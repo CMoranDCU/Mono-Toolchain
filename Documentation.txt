@@ -1,0 +1,38 @@
+Library: 
+	Initialisation Function. (__initWendigo[TargetArch, StartFunction])
+	
+	Change Statement Operation. (__wendigoChangeOpcode[Opcode, Pointer to Function]) //Function must have operand: <StatementDescriptor*>
+	Implement Interpreted Statement. (__wendigoAddInterpretation[Opcode, Pointer to Function]) //Function must have operand: <StatementDescriptor*>
+	
+	Execute Compilation. (__wendigoCompile[FileBuffer, FileBufferSize])
+	Run Compilation. (__runWendigo[interpreterFunction, Buffer]) //interpreterFunction must handle ALL cases, including unknown statments. (Switch statement)
+
+	--Note-- 
+	
+		* Freestanding version requires developer to implement their own execution environment.
+		* Freestanding version requires developer to allocate for all the necessary buffers __initWendigo() uses.
+	
+	--End Note--
+
+	--Terminology--
+		
+		Statement: Name given to the opcodes.
+		Signature: Functions and variables do not have names, only a unique (64/32)bit identifier.
+
+	--End Terminology--
+
+Statements: 
+	#define STATEMENT_CREATEFUNCTION 0x01 : 
+		Specifies the start of a new function with a given signature.
+
+	#define STATEMENT_ENDFUNCTION 0x02 :
+		Specifies the end of the function, making sure no other statements are passed.
+
+	#define STATEMENT_FUNCRETURN 0x03 : 
+		Uses the (pseudo)return instruction, and executes any arithmetic passed.
+
+	#define STATEMENT_FUNCCALL 0x04 : 
+		[Depreciated] Allows you to call a function without assigning it to a variable.
+
+	#define STATEMENT_DECLAREFUNCTION 0x05 : 
+		Allows the ability for functions to be defined before a body is present. [WIP][Restrictions apply]
