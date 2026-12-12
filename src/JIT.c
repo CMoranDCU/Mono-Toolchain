@@ -24,10 +24,25 @@ void initJIT(void)
 
 			assemblerAdd = x64JITAdd;
 			assemblerSub = x64JITSub;
+			assemblerMul = x64JITMul;
+			assemblerDiv = x64JITDiv;
+			assemblerMod = x64JITMod;
+
+			assemblerOR = x64JITOR;
+			assemblerXOR = x64JITXOR;
+			assemblerAND = x64JITAND;
+			assemblerNOT = x64JITNOT;
+
+			assemblerSHL = x64JITSHL;
+			assemblerSHR = x64JITSHR;
+
+			assemblerReference = x64JITReference;
+			assemblerDereference = x64JITDereference;
 
 			assemblerPush = x64JITPush;
 			assemblerPop = x64JITPop;
-			
+
+			assemblerCall = x64JITCall;
 			assemblerReturn = x64JITReturn;
 
 			assemblerCMP = x64JITCMP;
@@ -91,6 +106,9 @@ void initJIT(void)
 
 			assemblerSHL = Thumb2JITSHL;
 			assemblerSHR = Thumb2JITSHR;
+
+			assemblerReference = Thumb2JITReference;
+			assemblerDereference = Thumb2JITDereference;
 
 			assemblerPush = Thumb2JITPush;
 			assemblerPop = Thumb2JITPop;

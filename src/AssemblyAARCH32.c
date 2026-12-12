@@ -107,6 +107,12 @@ static uint8_t registerListToConstant(uint8_t Register)
 		case REGISTER_INSTRUCTIONPOINTER:
 			Register = R15;
 			return R15;
+
+		//AAPCS argument registers.
+		case REGISTER_ARGUMENT_0: return R0;
+		case REGISTER_ARGUMENT_1: return R1;
+		case REGISTER_ARGUMENT_2: return R2;
+		case REGISTER_ARGUMENT_3: return R3;
 	}
 
 	return 0;
@@ -191,7 +197,7 @@ static uint32_t encodePopInstruction(uint8_t Condition, uint16_t Register)
 {
 	uint32_t Value = ((Condition << 28) | (0b100010111101 << 16) | Register);
 
-	changeEndian((int32_t*)&Value, sizeof(Value));
+	changeEndian((uint8_t*)&Value, sizeof(Value));
 	return Value;
 }
 
@@ -575,7 +581,8 @@ void AARCH32JITCall(uint32_t FunctionSignature)
 	int8_t Buffer[BUFFER_MAX_SIZE] = { 0 };
 	uint8_t BufferSize = 0;
 
-	uint32_t Offset = (Functions[FunctionSignature].Location - (_wendigoAssemblerTextBufferLength + 4*(_wendigoArithFunctionCount + 1 - _wendigoArithFunctionSignature)));
+	//Functions[].Location is the function's first byte; ARM reads PC as this instruction + 8.
+	int32_t Offset = (int32_t)(Functions[FunctionSignature].Location - (_wendigoAssemblerTextBufferLength + 8));
 	uint32_t Instruction = ((CONDITION_NONE << 28) | (0b1010 << 24) | (Offset / 4 & 0xFFFFFF));
 
 	for (uint8_t x = 0; x < BUFFER_MAX_SIZE; x++)

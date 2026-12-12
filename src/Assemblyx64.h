@@ -5,11 +5,22 @@ void x64JITMove(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
 //Arithmetic.
 void x64JITAdd(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
 void x64JITSub(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
-
 void x64JITMul(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
+void x64JITDiv(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
+void x64JITMod(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
 
-void x64OR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
-void x64XOR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
+//Bitwise.
+void x64JITOR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
+void x64JITXOR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
+void x64JITAND(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
+void x64JITNOT(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
+
+void x64JITSHL(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
+void x64JITSHR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
+
+//Pointers.
+void x64JITReference(uint8_t Register, AssemblerDescriptor* Descriptor);
+void x64JITDereference(uint8_t Register, AssemblerDescriptor* Descriptor);
 
 //Operations.
 void x64JITCall(uint32_t FunctionSignature);

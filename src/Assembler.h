@@ -11,6 +11,13 @@
 #define REGISTER_INSTRUCTIONPOINTER	0x06
 #define REGISTER_INDEX				0x07
 
+//Argument registers, in calling-convention order. Each backend maps
+//these to the real registers of its ABI (System V / Windows x64, AAPCS).
+#define REGISTER_ARGUMENT_0			0x30
+#define REGISTER_ARGUMENT_1			0x31
+#define REGISTER_ARGUMENT_2			0x32
+#define REGISTER_ARGUMENT_3			0x33
+
 #define REGISTER_FPU_PRIMARY		0x11
 #define REGISTER_FPU_SECONDARY		0x12
 
@@ -74,8 +81,8 @@ extern void(*assemblerSHR)(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
 //Conditionals.
 extern void(*assemblerCMP)(AssemblerDescriptor * LHS, AssemblerDescriptor * RHS);
 
-extern void(*assemblerEQ)(uint32_t* Location);
-extern void(*assemblerNE)(uint32_t* Location);
+extern void(*assemblerEQ)(uint32_t Location);
+extern void(*assemblerNE)(uint32_t Location);
 
-extern void(*assemblerLT)(uint32_t* Location);
-extern void(*assemblerGT)(uint32_t* Location);
+extern void(*assemblerLT)(uint32_t Location);
+extern void(*assemblerGT)(uint32_t Location);

@@ -2,13 +2,10 @@
 
 uint32_t _wendigoArithGlobalBufferOffsetCount = 0;
 
+//Abstract argument registers; each backend maps them to its target ABI.
 uint8_t _wendigoArithGlobalCallingConvention[12] =
 {
-#ifdef _WIN32
-	0x02, 0x03, 0x08, 0x09
-#elif __unix__
-	0x06, 0x07, 0x03, 0x02
-#endif
+	REGISTER_ARGUMENT_0, REGISTER_ARGUMENT_1, REGISTER_ARGUMENT_2, REGISTER_ARGUMENT_3
 };
 
 extern uint8_t _wendigoMainGlobalInputArch;

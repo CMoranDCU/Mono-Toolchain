@@ -12,6 +12,10 @@ enum _StackChangeArchs
 
     STACK_THUMB2_CONDITIONLESS = 0x04,
     STACK_THUMB2_CONDITIONAL = 0x06,
+
+    //sub rsp, imm32 (REX.W 81 /5 id) and jcc rel32 (0F 8x cd).
+    STACK_X64_CONDITIONLESS = 0x07,
+    STACK_X64_CONDITIONAL = 0x06,
 } StackChangeArchs;
 
 enum _ArchVariableMaxSize
@@ -66,6 +70,12 @@ uint16_t StructCount = 0;
 
 //Conditionals.
 uint32_t ConditionalCount = 0;
+
+//Calls to functions not yet defined, patched in resolveCallFixups().
+#define MAX_CALL_FIXUPS 256
+static uint32_t CallFixupLocations[MAX_CALL_FIXUPS];
+static uint32_t CallFixupSignatures[MAX_CALL_FIXUPS];
+static uint32_t CallFixupCount = 0;
 
 //Blocks.
 static uint16_t BlockVariableListCount = 0;
@@ -301,19 +311,19 @@ void addBlock(uint8_t Type)
     {
         case ARCH_AARCH32:
             if (!Type) _wendigoAssemblerTextBufferLength += STACK_AARCH32_CONDITIONLESS;
-            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += 0;
+            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += STACK_AARCH32_CONDITIONLESS;
             else _wendigoAssemblerTextBufferLength += STACK_AARCH32_CONDITIONAL;
             return;
 
         case ARCH_AARCH64:
             if (!Type) _wendigoAssemblerTextBufferLength += STACK_AARCH64_CONDITIONLESS;
-            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += 0;
+            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += STACK_AARCH64_CONDITIONLESS;
             else _wendigoAssemblerTextBufferLength += STACK_AARCH64_CONDITIONAL;
             return;
 
         case ARCH_THUMB2:
             if(!Type) _wendigoAssemblerTextBufferLength += STACK_THUMB2_CONDITIONLESS;
-            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += 0;
+            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += STACK_THUMB2_CONDITIONLESS;
             else _wendigoAssemblerTextBufferLength += STACK_THUMB2_CONDITIONAL;
             return;
         
@@ -321,6 +331,9 @@ void addBlock(uint8_t Type)
             return;
 
         case ARCH_X64:
+            if (!Type) _wendigoAssemblerTextBufferLength += STACK_X64_CONDITIONLESS;
+            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += STACK_X64_CONDITIONLESS;
+            else _wendigoAssemblerTextBufferLength += STACK_X64_CONDITIONAL;
             return;
 
         default: 
@@ -435,11 +448,47 @@ uint8_t arithDeclareStruct(StatementDescriptor* Statement)
     return 0;
 }
 
+void addCallFixup(uint32_t Signature)
+{
+    if (CallFixupCount >= MAX_CALL_FIXUPS)
+    {
+        printf("Too many calls to functions that are not defined yet!\n");
+        exit(1);
+    }
+
+    CallFixupLocations[CallFixupCount] = _wendigoAssemblerTextBufferLength;
+    CallFixupSignatures[CallFixupCount++] = Signature;
+}
+
+//Re-emits each recorded call in place, now that its target has an address.
+//Call instructions are a fixed size on every backend, so this overwrites exactly the original.
+uint8_t resolveCallFixups(void)
+{
+    uint32_t End = _wendigoAssemblerTextBufferLength;
+
+    for (uint32_t x = 0; x < CallFixupCount; x++)
+    {
+        if (!Functions[CallFixupSignatures[x]].doesExist)
+        {
+            printf("Call to function %u, which is never defined!\n", CallFixupSignatures[x]);
+            return 1;
+        }
+
+        _wendigoAssemblerTextBufferLength = CallFixupLocations[x];
+        assemblerCall(CallFixupSignatures[x]);
+    }
+
+    _wendigoAssemblerTextBufferLength = End;
+    CallFixupCount = 0;
+    return 0;
+}
+
 void initArith(void)
 {
     if (_wendigoMainGlobalJITFlag) initJIT();
 
-    Functions = malloc(sizeof(FunctionDescriptor) * 128);
+    //Zeroed, so doesExist is 0 for functions not defined yet.
+    Functions = calloc(128, sizeof(FunctionDescriptor));
     if (!Functions) return;
 
     Structs = malloc(sizeof(StructDescriptor) * 128);
@@ -452,6 +501,7 @@ void initArith(void)
 
 void endArith(void)
 {
+    resolveCallFixups();
     fwrite(_wendigoAssemblerTextBuffer, 1, _wendigoAssemblerTextBufferLength, _wendigoMainGlobalOutputFile);
 
     free(_wendigoAssemblerTextBuffer);

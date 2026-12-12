@@ -47,6 +47,9 @@ void getPrecedence(PrecedenceDescriptor* Orders, TokenDescriptor* Tokens);
 
 void optimiseArithmetic(TokenDescriptor* Tokens, PrecedenceDescriptor* Orders);
 
+void addCallFixup(uint32_t Signature);
+uint8_t resolveCallFixups(void);
+
 void addBlock(uint8_t Type);
 void removeBlock(uint32_t Amount);
 

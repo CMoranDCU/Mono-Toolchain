@@ -157,8 +157,10 @@ static uint8_t writeArithmetic(TokenDescriptor* Tokens, PrecedenceDescriptor* Or
                 assemblerMove(&LHSDescriptor, &RHSDescriptor);
             }
 
-            //Calling Function.
+            //Calling Function. A function defined later in the file has no address yet,
+            //so remember the call and patch it once everything is compiled.
             CHECK_ASSEMBLER_FUNCTION_FOUND(assemblerCall);
+            if (!Functions[Tokens->Tokens[0]].doesExist) addCallFixup(Tokens->Tokens[0]);
             assemblerCall(Tokens->Tokens[0]);
             return 0;
         }
@@ -990,15 +992,20 @@ uint8_t arithCreateFunction(StatementDescriptor* Statement)
 
     ConditionalCount = 0;
 
-    //Leaving Space for sub instruction at start of buffer.
-    addBlock(BLOCK_FUNCTION_SPECIFIER);
-
 	uint32_t OffsetLocation = Statement->Signature;
 
 	Functions[OffsetLocation].doesExist = 1;
 	Functions[OffsetLocation].Type = Statement->Type;
 	Functions[OffsetLocation].ParamCount = Statement->ArithmeticLength;
-    Functions[OffsetLocation].Location = _wendigoAssemblerTextBufferLength - 4;
+
+    //Calls branch here: the first byte of the function.
+    Functions[OffsetLocation].Location = _wendigoAssemblerTextBufferLength;
+
+    //Save the caller's frame first, so the epilogue (add sp, then Return) unwinds in reverse order.
+    assemblerPush(REGISTER_STACKPOINTER, 3);
+
+    //Leave space for the sub instruction, filled in by arithEndFunction once the frame size is known.
+    addBlock(BLOCK_FUNCTION_SPECIFIER);
 
     //Setting up Stack.
     MaxVariableCount = 128;
@@ -1016,7 +1023,6 @@ uint8_t arithCreateFunction(StatementDescriptor* Statement)
     Variables[VariableCount - 1].Type = ALI_TYPE_FNC;
 
     _wendigoArithGlobalHighestStackOffset = Variables[VariableCount - 1].StackOffset;
-    assemblerPush(REGISTER_STACKPOINTER, 3);
 	return 0;
 }
 
