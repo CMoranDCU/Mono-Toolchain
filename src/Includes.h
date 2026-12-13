@@ -1,10 +1,5 @@
 #pragma once 
-#include <stdlib.h>
-#include <stdio.h>
 #include <stdint.h>
-
-#include <string.h>
-#include <stdarg.h>
 
 //ERROR CODES.
 #define WENDIGO_ERRORCODE_INCOMPATIBLE_FILETYPE     0x01
@@ -12,30 +7,6 @@
 
 #define WENDIGO_ERRORCODE_CREATEFUNCTION_UNENDED    0x11
 #define WENDIGO_ERRORCODE_ENDFUNCTION_SIGERROR     0x12
-
-//Attached Debugging for both Freestanding and STDLIB.
-#ifdef WENDIGO_FREESTANDING
-
-#define WENDIGO_INCORRECT_FILETYPE		return WENDIGO_ERRORCODE_INCOMPATIBLE_FILETYPE;
-#define WENDIGO_INVALID_OPCODE			return WENDIGO_ERRORCODE_INVALID_OPCODE;
-#define WENDIGO_CREATEFUNCTION_UNENDED	return WENDIGO_ERRORCODE_CREATEFUNCTION_UNENDED;
-#define WENDIGO_ENDFUNCTION_SIG_ERROR   return WENDIGO_ERRORCODE_ENDFUNCTION_SIGERROR;
-
-#else
-
-#define WENDIGO_INCORRECT_FILETYPE		printf("File type incompatible with Wendigo!\n"); \
-										return WENDIGO_ERRORCODE_INCOMPATIBLE_FILETYPE;
-
-#define WENDIGO_INVALID_OPCODE			printf("The provided Opcode is not supported!\n"); \
-										return WENDIGO_ERRORCODE_INVALID_OPCODE;
-
-#define WENDIGO_CREATEFUNCTION_UNENDED	printf("The previous Function has not been ended correctly!\n"); \
-										return WENDIGO_ERRORCODE_CREATEFUNCTION_UNENDED;
-
-#define WENDIGO_ENDFUNCTION_SIGERROR   printf("The Signature of the Current Function does not match the Signature provided!\n"); \
-                                        return WENDIGO_ERRORCODE_ENDFUNCTION_SIGERROR;
-
-#endif
 
 //FLAGS.
 #define FLAG_LITTLE_ENDIAN           0x00
@@ -49,20 +20,36 @@ enum Opcodes
     STATEMENT_ENDFUNCTION       = 0x02,
     STATEMENT_FUNCRETURN        = 0x03,
     STATEMENT_FUNCCALL          = 0x04,
-    STATEMENT_DECLAREFUNCTION   = 0x05,
+    STATEMENT_DECLAREFUNCTION   = 0x05,     //External function: signature, type, parameter types. No body.
+    STATEMENT_NAMEFUNCTION      = 0x06,     //Symbol name for a function: signature, length, bytes.
 
     STATEMENT_CREATEVARIABLE    = 0x11,
     STATEMENT_CHANGEVARIABLE    = 0x12,
-    STATEMENT_DEREFERENCEVAR    = 0x13,
+    STATEMENT_DEREFERENCEVAR    = 0x13,     //*Variable = expression. Signature, length, expression.
 
-    //High level data-structures
+    //High level data-structures. Signature, length, member types (u32 each).
     STATEMENT_DECLARESTRUCT     = 0x14,
     STATEMENT_DECLAREUNION      = 0x15,
 
-    //Conditionals.
+    //Read-only data. Signature, length, bytes (copied into .rodata as given).
+    STATEMENT_DECLARESTRING     = 0x16,
+
+    //Globals. CREATEGLOBAL: signature, type, length, optional '#' constant initialiser.
+    //CHANGEGLOBAL: signature (member << 16 for structs), length, expression.
+    STATEMENT_CREATEGLOBAL      = 0x17,
+    STATEMENT_CHANGEGLOBAL      = 0x18,
+
+    //Conditionals. IF/WHILE/FOR: length, condition (empty = always true for loops).
     STATEMENT_CONDITIONALIF     = 0x21,
     STATEMENT_CONDITIONALWHILE  = 0x22,
     STATEMENT_CONDITIONALFOR    = 0x23,
+
+    //No payload. ELSE must directly follow the DELETEBLOCK of an IF. FORSTEP marks where
+    //a FOR body's step statements start (CONTINUE jumps there).
+    STATEMENT_CONDITIONALELSE   = 0x24,
+    STATEMENT_BREAK             = 0x25,
+    STATEMENT_CONTINUE          = 0x26,
+    STATEMENT_FORSTEP           = 0x27,
 
     //Block based.
     STATEMENT_CREATEBLOCK       = 0x31,
@@ -77,13 +64,16 @@ enum Opcodes
 
 #define STATEMENT_SYSCALL           0x51
 
+//Host extension: leaves the program for the host (see WIL.md, YIELD).
+#define STATEMENT_YIELD             0x61
+
 //Return types. (2 bytes in size)
 //All of byte two
 //Determines if it is data structure.
 //(Rest are for dev implementation).
-#define CALI_GETSIGNATURE(x)    x & 0x0000FFFF
-#define CALI_GETSUBSIGNATURE(x) x & 0xFFFF0000
-#define CALI_GETSTRUCTURE(x)    x & 0xFFFF0000
+#define CALI_GETSIGNATURE(x)    ((x) & 0x0000FFFF)
+#define CALI_GETSUBSIGNATURE(x) (((x) & 0xFFFF0000) >> 16)
+#define CALI_GETSTRUCTURE(x)    (((x) & 0xFFFF0000) >> 16)
 
 #define CALI_DATATYPE_STRUCTURE	0b11111111
 
@@ -135,12 +125,23 @@ enum TokenTypes
 
     TOKEN_TYPE_STRUCT   = 0x06,
     TOKEN_TYPE_UNION    = 0x07,
+
+    //'"' + signature: address of a DECLARESTRING constant.
+    TOKEN_TYPE_STRING   = 0x08,
+
+    //'`' + signature (member << 16): a global variable.
+    TOKEN_TYPE_GLOBAL   = 0x09,
+
+    //':' + 4 bytes (float) / '.' + 8 bytes (double): IEEE-754 literals. The token's value
+    //is the literal's offset in .rodata, where getTokens places it.
+    TOKEN_TYPE_FLOAT32  = 0x0A,
+    TOKEN_TYPE_FLOAT64  = 0x0B,
 };
 
-//Order of Operators.
+//Operator classes. (Indices into PrecedenceDescriptor)
 enum Operators
 {
-    OPERATOR_COUNT      = 14,
+    OPERATOR_COUNT      = 16,
 
     ORDER_MULTIPLY      = 0x01,
     ORDER_DIVIDE        = 0x02,
@@ -149,16 +150,12 @@ enum Operators
     ORDER_SUBSTRACTION  = 0x05,
 
     ORDER_XOR           = 0x06,
-    ORDER_AND           = 0x0d,
+    ORDER_AND           = 0x07,     //Also unary '&' (address of).
     ORDER_OR            = 0x08,
     ORDER_NOT           = 0x09,
 
-    ORDER_GREATERTHAN   = 0x0a,
-    ORDER_LESSTHAN      = 0x0b,
-    ORDER_EQUALTO       = 0x0c,
-
-    ORDER_REFERENCE     = 0x0d,
-    ORDER_DEREFERENCE   = 0x0e,
+    ORDER_SHIFTLEFT     = 0x0a,     //'['
+    ORDER_SHIFTRIGHT    = 0x0b,     //']'
 };
 
 typedef struct _StatementDescriptor
@@ -175,24 +172,29 @@ typedef struct _StatementDescriptor
     char* Arithmetic;
 } StatementDescriptor;
 
+//Tokens in one expression (or one call argument; arguments are tokenised separately).
+#define WENDIGO_MAX_TOKENS  128
+
 typedef struct _TokenDescriptor
 {
     uint32_t TokenCount;
     
-    uint32_t Tokens[32];
-    uint8_t Type[32];
+    uint32_t Tokens[WENDIGO_MAX_TOKENS];
+    uint8_t Type[WENDIGO_MAX_TOKENS];
     
-    //Function Specific
-    StatementDescriptor Functions[32][32];
-    uint8_t FunctionParamCounts[32];
+    //Function tokens: where their argument list starts ((u8 length, bytes) per argument)
+    //and how many arguments there are. Arguments are tokenised when the call is emitted.
+    char* FunctionArguments[WENDIGO_MAX_TOKENS];
+    uint8_t FunctionParamCounts[WENDIGO_MAX_TOKENS];
 
-    uint8_t ReturnType;
+    //Type of the destination (0 if none): it decides the width of the evaluation.
+    uint32_t ReturnType;
 } TokenDescriptor;
 
 typedef struct _PrecedenceDescriptor
 {
     uint8_t OperatorCounts[OPERATOR_COUNT];
-    uint32_t OperatorLocations[OPERATOR_COUNT][32];
+    uint8_t OperatorLocations[OPERATOR_COUNT][WENDIGO_MAX_TOKENS / 2];
 } PrecedenceDescriptor;
 
 typedef struct _VariableDescriptor
@@ -204,8 +206,18 @@ typedef struct _VariableDescriptor
 
 typedef struct _FunctionDescriptor
 {
-    //Just to make sure it exists.
+    //Just to make sure it exists. (Defined here, or declared external)
     uint8_t doesExist;
+
+    //Declared with STATEMENT_DECLAREFUNCTION: resolved by the linker.
+    uint8_t isExternal;
+
+    //Symbol name from STATEMENT_NAMEFUNCTION (points into the input buffer), or none.
+    int8_t* Name;
+    uint16_t NameLength;
+
+    //ELF symbol index once an external symbol has been created for it.
+    uint32_t SymbolIndex;
     
     //Return Type.
     uint32_t Type;
@@ -220,10 +232,23 @@ typedef struct _FunctionDescriptor
 
 typedef struct _BlockDescriptor 
 {
+    //Where the block's reserved hole (if any) starts in .text.
     uint32_t Location;
     
-    //Type is used for Conditionals.
+    //0 = plain block, 'f' = function body, 'i' = if, 'e' = else, 'w' = while, 'o' = for.
     uint8_t Type;
+
+    //Stack slot allocator position when the block opened. Restored when it closes,
+    //so slots of variables declared inside the block can be reused afterwards.
+    uint32_t StackTop;
+
+    //Unique per block; pending jumps refer to their block by it.
+    uint32_t Identity;
+
+    //Loops: where the condition starts, and (for) where the step statements start.
+    uint32_t LoopStart;
+    uint32_t StepStart;
+    uint8_t hasStep;
 } BlockDescriptor;
 
 typedef struct _StructDescriptor
@@ -234,19 +259,80 @@ typedef struct _StructDescriptor
     //Total Amount of Elements in the Struct.
     uint16_t ParamCount;
 
-    //The Types.
+    //The Types, and each member's offset (C layout: naturally aligned).
     uint32_t ParamTypes[16];
+    uint32_t Offsets[16];
+
+    uint8_t Alignment;
+    uint8_t isUnion;
+    uint8_t isDeclared;
 } StructDescriptor;
+
+//Constants are limited to 32 bits. The IL encodes them in 4 bytes. In a 64-bit operation
+//they are sign-extended when the expression is signed and zero-extended when unsigned.
+#define WENDIGO_CONSTANT_MAX    0xFFFFFFFFu
 
 typedef union _RegisterTypeUnion
 {
     uint8_t Register;
-    size_t Value;
+    uint32_t Value;
 } RegisterTypeUnion;
+
+_Static_assert(sizeof(((RegisterTypeUnion*)0)->Value) == 4, "Wendigo constants must be 32-bit.");
 
 typedef struct _AssemblerDescriptor
 {
     uint8_t Type;
     uint8_t RegisterSize;
     RegisterTypeUnion Union;
+
+    //Loads: sign-extend instead of zero-extend. Arithmetic (on the left-hand side):
+    //signed division, remainder and right shift. Immediates: sign-extend to 64 bits.
+    uint8_t isSigned;
 } AssemblerDescriptor;
+
+typedef struct _WILDescriptor
+{
+    //IO for Intermediate Language.
+    int8_t* WILInputBuffer;
+    uint32_t WILInputBufferSize;
+
+    int8_t* WILTEXTOutputBuffer;
+    uint32_t* WILTEXTOutputBufferSize;
+
+    int8_t* WILBSSOutputBuffer;
+    uint32_t* WILBSSOutputBufferSize;
+
+    int8_t* WILDATAOutputBuffer;
+    uint32_t* WILDATAOutputBufferSize;
+
+    int8_t* WILRODATAOutputBuffer;
+    uint32_t* WILRODATAOutputBufferSize;
+
+    //Exclusive to AOT Files.
+    int8_t* WILCOMMENTOutputBuffer;
+    uint32_t* WILCOMMENTOutputBufferSize;
+
+    int8_t* WILAOTOutputBuffer;
+    uint32_t* WILAOTOutputBufferSize;
+
+    int8_t* WILAOTFileOutputBuffer;
+    uint32_t* WILAOTFileOutputBufferSize;
+} WILDescriptor;
+
+typedef struct _AllocatorDescriptor
+{
+    //Storage for information used by the library to execute desired result.
+    int8_t* VariableBuffer;
+    uint32_t VariableBufferSize;
+
+    int8_t* FunctionBuffer;
+    uint32_t FunctionBufferSize;
+
+    int8_t* StructBuffer;
+    uint32_t StructBufferSize;
+
+    int8_t* BlockBuffer;
+    uint32_t BlockBufferSize;
+
+} AllocatorDescriptor;

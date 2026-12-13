@@ -3,112 +3,40 @@
 //Different Archs.
 #include "Assemblyx64.h"
 #include "AssemblyAARCH32.h"
+#include "AssemblyAARCH64.h"
 #include "AssemblyThumb2.h"
+#include "AssemblyThumb1.h"
 
 extern uint8_t _wendigoMainGlobalInputArch;
 
-void initJIT(void)
+//Points the assembler at the output buffers and installs the selected backend.
+uint8_t initAssembler(WILDescriptor* WILDetails)
 {
-	//Allocating for Assembler. (Just for now lol)
-	_wendigoAssemblerTextBuffer = calloc(4, 1024);
-	if (!_wendigoAssemblerTextBuffer) return;
-
+	_wendigoAssemblerTextBuffer = WILDetails->WILTEXTOutputBuffer;
+	_wendigoAssemblerTextBufferMaxLength = *WILDetails->WILTEXTOutputBufferSize;
 	_wendigoAssemblerTextBufferLength = 0;
 
-	//Directing assembler functions to correct architecture.
+	_wendigoAssemblerBSSBuffer = WILDetails->WILBSSOutputBuffer;
+	_wendigoAssemblerBSSBufferMaxLength = WILDetails->WILBSSOutputBufferSize ? *WILDetails->WILBSSOutputBufferSize : 0;
+	_wendigoAssemblerBSSBufferLength = 0;
+
+	_wendigoAssemblerDATABuffer = WILDetails->WILDATAOutputBuffer;
+	_wendigoAssemblerDATABufferMaxLength = WILDetails->WILDATAOutputBufferSize ? *WILDetails->WILDATAOutputBufferSize : 0;
+	_wendigoAssemblerDATABufferLength = 0;
+
+	_wendigoAssemblerRODATABuffer = WILDetails->WILRODATAOutputBuffer;
+	_wendigoAssemblerRODATABufferMaxLength = WILDetails->WILRODATAOutputBufferSize ? *WILDetails->WILRODATAOutputBufferSize : 0;
+	_wendigoAssemblerRODATABufferLength = 0;
+
 	switch(_wendigoMainGlobalInputArch)
 	{
-		case ARCH_X64:
-		{
-			assemblerMove = x64JITMove;
-
-			assemblerAdd = x64JITAdd;
-			assemblerSub = x64JITSub;
-
-			assemblerPush = x64JITPush;
-			assemblerPop = x64JITPop;
-			
-			assemblerReturn = x64JITReturn;
-
-			assemblerCMP = x64JITCMP;
-
-			assemblerEQ = x64JITJEQ;
-			assemblerNE = x64JITJNE;
-
-			assemblerLT = x64JITJLT;
-			assemblerGT = x64JITJGT;
-			return;
-		}
-
-		case ARCH_AARCH32: 
-		{
-			assemblerMove = AARCH32JITMove;
-
-			assemblerAdd = AARCH32JITAdd;
-			assemblerSub = AARCH32JITSub;
-			assemblerMul = AARCH32JITMul;
-			assemblerDiv = AARCH32JITDiv;
-			assemblerMod = AARCH32JITMod;
-
-			assemblerOR = AARCH32JITOR;
-			assemblerXOR = AARCH32JITXOR;
-			assemblerAND = AARCH32JITAND;
-			assemblerNOT = AARCH32JITNOT;
-
-			assemblerSHL = AARCH32JITSHL;
-			assemblerSHR = AARCH32JITSHR;
-
-			assemblerPush = AARCH32JITPush;
-			assemblerPop = AARCH32JITPop;
-
-			assemblerCall = AARCH32JITCall;
-			assemblerReturn = AARCH32JITReturn;
-
-			assemblerCMP = AARCH32JITCMP;
-
-			assemblerEQ = AARCH32JITJEQ;
-			assemblerNE = AARCH32JITJNE;
-
-			assemblerLT = AARCH32JITJLT;
-			assemblerGT = AARCH32JITJGT;
-			return;
-		}
-
-		case ARCH_THUMB2:
-		{
-			assemblerMove = Thumb2JITMove;
-
-			assemblerAdd = Thumb2JITAdd;
-			assemblerSub = Thumb2JITSub;
-			assemblerMul = Thumb2JITMul;
-			assemblerDiv = Thumb2JITDiv;
-			assemblerMod = Thumb2JITMod;
-
-			assemblerOR = Thumb2JITOR;
-			assemblerXOR = Thumb2JITXOR;
-			assemblerAND = Thumb2JITAND;
-			assemblerNOT = Thumb2JITNOT;
-
-			assemblerSHL = Thumb2JITSHL;
-			assemblerSHR = Thumb2JITSHR;
-
-			assemblerPush = Thumb2JITPush;
-			assemblerPop = Thumb2JITPop;
-
-			assemblerCall = Thumb2JITCall;
-			assemblerReturn = Thumb2JITReturn;
-
-			assemblerCMP = Thumb2JITCMP;
-
-			assemblerEQ = Thumb2JITJEQ;
-			assemblerNE = Thumb2JITJNE;
-
-			assemblerLT = Thumb2JITJLT;
-			assemblerGT = Thumb2JITJGT;
-			return;
-		}
-
+		case ARCH_X64:		return x64Initialise();
+		case ARCH_X86:		return x86Initialise();
+		case ARCH_AARCH64:	return AARCH64Initialise();
+		case ARCH_AARCH32:	return AARCH32Initialise();
+		case ARCH_THUMB2:	return Thumb2Initialise();
+		case ARCH_THUMB:	return Thumb1Initialise();
 	}
 
-	return;
+	return 1;
 }
