@@ -25,6 +25,8 @@ uint8_t(*assemblerPrologue)(void);
 uint8_t(*assemblerReturn)(void);
 uint8_t(*assemblerCall)(uint32_t Signature);
 uint8_t(*assemblerCallHelper)(uint32_t Helper);
+uint8_t(*assemblerYieldRuntime)(uint32_t ContextSlot, uint32_t* ResumeLocation);
+uint8_t(*assemblerYieldCall)(void);
 
 //Arithmetic.
 uint8_t(*assemblerAdd)(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS);
@@ -86,7 +88,6 @@ const char* assemblerHelperName(uint32_t Helper)
 {
 	switch (Helper)
 	{
-		case HELPER_YIELD:				return "wendigoYield";
 		case HELPER_SIGNED_DIVIDE:		return "__aeabi_idiv";
 		case HELPER_UNSIGNED_DIVIDE:	return "__aeabi_uidiv";
 		case HELPER_SIGNED_DIVMOD:		return "__aeabi_idivmod";

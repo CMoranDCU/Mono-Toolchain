@@ -825,6 +825,91 @@ uint8_t AARCH32JITNop(uint32_t Bytes)
 
 //JIT: fills in a relocation now that the final addresses are known. Re-emits the
 //instruction in place, so endianness is handled the same way as everywhere else.
+/*
+	YIELD routines (see Assembler.h), ARM state. Every jump goes back to a known place:
+
+		Continue:	mov sp, r1
+		Restore:	pop {r4-r11, pc}
+		Switch:		r12 = context; Block = r0; Continue = lr; push {r4-r11, lr};
+					ProgramStack = sp; sp = HostStack; r0 = 1; b Restore
+		Resume:		push {r4-r11, lr}; slot = r0; HostStack = sp;
+					r1 = ProgramStack; bne Continue
+					sp = StackTop; blx Entry; Result = r0; Finished = 1; ProgramStack = 0;
+					sp = HostStack; r0 = 0; b Restore
+
+	d8-d15 are never used by the program's own code, so they keep the host's values.
+*/
+static uint32_t YieldSwitch = 0;
+
+#define YIELD_STR(T, N, Word)	(0xE5800000u | ((uint32_t)(N) << 16) | ((uint32_t)(T) << 12) | ((Word) * 4u))
+#define YIELD_LDR(T, N, Word)	(0xE5900000u | ((uint32_t)(N) << 16) | ((uint32_t)(T) << 12) | ((Word) * 4u))
+
+//r12 = the context (from the .bss slot)
+static void loadContext(uint32_t ContextSlot, uint8_t Dereference)
+{
+	uint32_t Start = _wendigoAssemblerTextBufferLength;
+	emitMoveWide(ARM_MOVW, ARM_SCRATCH, 0);
+	emitMoveWide(ARM_MOVT, ARM_SCRATCH, 0);
+	if (assemblerAddRelocation(Start, 0, RELOCATION_ADDRESS_LOW16, RELOCATION_TARGET_BSS, ContextSlot)) _AARCH32Failed = 1;
+	if (assemblerAddRelocation(Start + AARCH32_INSTRUCTION_SIZE, 0, RELOCATION_ADDRESS_HIGH16, RELOCATION_TARGET_BSS, ContextSlot)) _AARCH32Failed = 1;
+	if (Dereference) emit(YIELD_LDR(12, 12, 0));
+}
+
+uint8_t AARCH32JITYieldRuntime(uint32_t ContextSlot, uint32_t* ResumeLocation)
+{
+	uint32_t Continue = _wendigoAssemblerTextBufferLength;
+	emit(0xE1A0D001u);									//mov sp, r1
+
+	uint32_t Restore = _wendigoAssemblerTextBufferLength;
+	emit(0xE8BD8FF0u);									//pop {r4-r11, pc}
+
+	YieldSwitch = _wendigoAssemblerTextBufferLength;
+	loadContext(ContextSlot, 1);
+	emit(YIELD_STR(0, 12, CONTEXT_BLOCK));
+	emit(YIELD_STR(14, 12, CONTEXT_CONTINUE));
+	emit(0xE92D4FF0u);									//push {r4-r11, lr}
+	emit(0xE1A0100Du);									//mov r1, sp
+	emit(YIELD_STR(1, 12, CONTEXT_PROGRAM_STACK));
+	emit(YIELD_LDR(1, 12, CONTEXT_HOST_STACK));
+	emit(0xE1A0D001u);
+	emit(0xE3A00001u);									//mov r0, #1
+	AARCH32JITBranch(CONDITION_ALWAYS, Restore);
+
+	*ResumeLocation = _wendigoAssemblerTextBufferLength;
+	emit(0xE92D4FF0u);
+	loadContext(ContextSlot, 0);
+	emit(YIELD_STR(0, 12, 0));
+	emit(0xE1A0100Du);
+	emit(YIELD_STR(1, 0, CONTEXT_HOST_STACK));
+	emit(YIELD_LDR(1, 0, CONTEXT_PROGRAM_STACK));
+	emit(0xE3510000u);									//cmp r1, #0
+	AARCH32JITBranch(CONDITION_NOTEQUAL, Continue);
+
+	emit(YIELD_LDR(1, 0, CONTEXT_STACK_TOP));
+	emit(0xE1A0D001u);
+	emit(YIELD_LDR(2, 0, CONTEXT_ENTRY));
+	emit(0xE12FFF32u);									//blx r2
+
+	loadContext(ContextSlot, 1);
+	emit(YIELD_STR(0, 12, CONTEXT_RESULT));
+	emit(0xE3A01001u);									//mov r1, #1
+	emit(YIELD_STR(1, 12, CONTEXT_FINISHED));
+	emit(0xE3A01000u);									//mov r1, #0
+	emit(YIELD_STR(1, 12, CONTEXT_PROGRAM_STACK));
+	emit(YIELD_LDR(1, 12, CONTEXT_HOST_STACK));
+	emit(0xE1A0D001u);
+	emit(0xE3A00000u);									//mov r0, #0
+	AARCH32JITBranch(CONDITION_ALWAYS, Restore);
+
+	return takeStatus();
+}
+
+uint8_t AARCH32JITYieldCall(void)
+{
+	emitBranch(CONDITION_AL, ARM_BRANCH_LINK, YieldSwitch);
+	return takeStatus();
+}
+
 uint8_t AARCH32JITPatchRelocation(RelocationDescriptor* Relocation, uint64_t Target, uint64_t Place)
 {
 	uint32_t Temp = _wendigoAssemblerTextBufferLength;
@@ -1077,6 +1162,8 @@ uint8_t AARCH32Initialise(void)
 	assemblerReturn = AARCH32JITReturn;
 	assemblerCall = AARCH32JITCall;
 	assemblerCallHelper = AARCH32JITCallHelper;
+	assemblerYieldRuntime = AARCH32JITYieldRuntime;
+	assemblerYieldCall = AARCH32JITYieldCall;
 
 	assemblerCMP = AARCH32JITCMP;
 	assemblerBranch = AARCH32JITBranch;

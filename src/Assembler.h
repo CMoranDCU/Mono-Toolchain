@@ -228,12 +228,7 @@ enum AssemblerHelpers
 	HELPER_D2UIZ           = 0x1D,	//__aeabi_d2uiz
 	HELPER_F2D             = 0x1E,	//__aeabi_f2d
 	HELPER_D2F             = 0x1F,	//__aeabi_d2f
-
-	//YIELD: leaves the JIT code for the host (value in PRIMARY; the return address is
-	//where execution continues). Provided by the embedder, see Example/JIT.
-	HELPER_YIELD           = 0x20,	//wendigoYield
-
-	HELPER_COUNT				= 0x21,
+	HELPER_COUNT				= 0x20,
 };
 
 const char* assemblerHelperName(uint32_t Helper);
@@ -284,6 +279,34 @@ extern uint8_t(*assemblerPrologue)(void);
 extern uint8_t(*assemblerReturn)(void);
 
 extern uint8_t(*assemblerCall)(uint32_t Signature);
+
+/*
+	YIELD support, generated into the program itself (no host assembly):
+
+	assemblerYieldRuntime emits two routines at the current position (before the first
+	function) and returns the resume routine's location:
+		resume(WendigoContext*)  C calling convention. Saves the host's callee-saved registers
+		                         and stack pointer in the context, then starts the entry
+		                         function on Context->StackTop (first time) or switches back to
+		                         the program where it yielded. Returns 1 when the program yields,
+		                         0 when the entry function returns (Result, Finished set).
+		switch                   called by YIELD with the block address in PRIMARY: records the
+		                         block and its own return address (where the program will
+		                         continue), saves the program's callee-saved registers and
+		                         stack pointer, and returns 1 from resume on the host's stack.
+	ContextSlot is a pointer-sized .bss word holding the running context.
+	assemblerYieldCall emits the call from a YIELD to the switch routine.
+
+	The context is pointer-sized words, in this order (see Freestanding.h, WendigoContext).
+*/
+enum YieldContextWords
+{
+	CONTEXT_HOST_STACK, CONTEXT_PROGRAM_STACK, CONTEXT_STACK_TOP, CONTEXT_ENTRY,
+	CONTEXT_BLOCK, CONTEXT_RESULT, CONTEXT_FINISHED, CONTEXT_CONTINUE, CONTEXT_WORDS,
+};
+
+extern uint8_t(*assemblerYieldRuntime)(uint32_t ContextSlot, uint32_t* ResumeLocation);
+extern uint8_t(*assemblerYieldCall)(void);
 
 //Calls a runtime helper (enum AssemblerHelpers). In JIT images, calls to external functions
 //and helpers load the absolute address first, so the target may be anywhere in memory.

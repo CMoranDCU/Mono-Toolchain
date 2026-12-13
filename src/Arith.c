@@ -2299,31 +2299,103 @@ uint8_t arithCallFunction(StatementDescriptor* Statement)
 }
 
 /*
-    YIELD: the value (an integer expression, or 0 when empty) goes in PRIMARY and the
-    embedder's wendigoYield helper is called. The helper hands the host the value and its
-    own return address, the point to continue from; resuming there carries on with the
-    statement after the YIELD. Nothing is live in registers between statements, so the
-    helper only has to keep the stack and the callee-saved registers.
+    YIELD: pauses the program and hands the host a call to make.
+
+    Statement: signature = the host function's number, payload = u8 count, then per value a
+    u8 length and an expression (like a call's arguments; integers or pointers). The program
+    builds, on its own stack, a block of pointer-sized words
+
+        { function, count, value 0, value 1, ... }
+
+    and calls the switch routine Wendigo generated (arithYieldRuntime) with the block's
+    address in PRIMARY. That routine saves the program's state and returns to the host from
+    its resume call; resuming continues after the YIELD. The block stays valid until then,
+    and the host may write back through pointer values (e.g. &result). Nothing is live in
+    registers between statements, so only the stack and callee-saved registers are kept.
 */
+uint32_t _wendigoYieldResume = 0xFFFFFFFF;
+
+uint8_t arithYieldRuntime(void)
+{
+    if (!assemblerYieldRuntime || !assemblerYieldCall) return 1;
+
+    //The running context: one pointer in .bss.
+    uint32_t Word = assemblerABI.PointerSize;
+    uint32_t Slot = (_wendigoAssemblerBSSBufferLength + Word - 1) & ~(Word - 1);
+    _wendigoAssemblerBSSBufferLength = Slot + Word;
+
+    uint32_t Start = _wendigoAssemblerTextBufferLength;
+    if (assemblerYieldRuntime(Slot, &_wendigoYieldResume)) return 1;
+
+    //Objects export the resume routine.
+    if (!_wendigoMainGlobalJITFlag)
+    {
+        static int8_t Name[] = "wendigoResume";
+        AOTSymbolDescriptor Symbol = { 0 };
+        Symbol.Name = Name;
+        Symbol.NameSize = sizeof Name;
+        Symbol.SymbolType = 0x03;
+        Symbol.Value = _wendigoYieldResume;
+        Symbol.SymbolSize = _wendigoAssemblerTextBufferLength - Start;
+        if (_wendigoAddAOTSymbol(&Symbol)) return 1;
+    }
+
+    return 0;
+}
+
 uint8_t arithYield(StatementDescriptor* Statement)
 {
-    if (!_wendigoIsInFunction) return 1;
+    if (!_wendigoIsInFunction || _wendigoYieldResume == 0xFFFFFFFF) return 1;
 
-    if (Statement->ArithmeticLength)
+    uint8_t Count = Statement->ArithmeticLength ? (uint8_t)Statement->Arithmetic[0] : 0;
+    uint32_t Word = assemblerABI.PointerSize;
+    uint8_t WordCode = (Word == 8) ? 3 : 2;
+    uint32_t PointerType = (Word == 8) ? 0x08 : 0x04;
+
+    uint32_t SavedTop = _wendigoArithStackTop;
+    uint32_t Block = allocateStackSlot((Count + 2) * Word);
+
+    char* Argument = Statement->Arithmetic + 1;
+    uint16_t Remaining = Statement->ArithmeticLength ? (uint16_t)(Statement->ArithmeticLength - 1) : 0;
+
+    for (uint8_t x = 0; x < Count; x++)
     {
+        if (!Remaining) return 1;
+
+        StatementDescriptor Value = { 0 };
+        Value.ArithmeticLength = (uint8_t)Argument[0];
+        Value.Arithmetic = Argument + 1;
+        if (1u + Value.ArithmeticLength > Remaining || !Value.ArithmeticLength) return 1;
+
+        Argument += 1 + Value.ArithmeticLength;
+        Remaining -= (uint16_t)(1 + Value.ArithmeticLength);
+
         uint32_t Type = 0;
-        uint32_t PointerType = (assemblerABI.PointerSize == 8) ? 0x08 : 0x04;
-        if (evaluateTyped(Statement, PointerType, &Type)) return 1;
+        if (evaluateTyped(&Value, PointerType, &Type)) return 1;
         if (isFloatType(Type)) return 1;
-    }
-    else
-    {
-        AssemblerDescriptor Primary = registerDescriptor(REGISTER_GENERIC_PRIMARY, 3);
-        AssemblerDescriptor Zero = immediateDescriptor(0, 3, 0);
-        if (assemblerMove(&Primary, &Zero)) return 1;
+
+        AssemblerDescriptor Slot = slotDescriptor(Block + (x + 2) * Word, WordCode);
+        AssemblerDescriptor Primary = registerDescriptor(REGISTER_GENERIC_PRIMARY, WordCode);
+        if (assemblerMove(&Slot, &Primary)) return 1;
     }
 
-    return assemblerCallHelper(HELPER_YIELD);
+    if (Remaining) return 1;
+
+    //Block[0] = function, Block[1] = count; PRIMARY = &Block
+    AssemblerDescriptor Primary = registerDescriptor(REGISTER_GENERIC_PRIMARY, WordCode);
+    AssemblerDescriptor Function = immediateDescriptor(Statement->Signature, WordCode, 0);
+    AssemblerDescriptor Number = immediateDescriptor(Count, WordCode, 0);
+    AssemblerDescriptor Header0 = slotDescriptor(Block, WordCode);
+    AssemblerDescriptor Header1 = slotDescriptor(Block + Word, WordCode);
+    if (assemblerMove(&Primary, &Function) || assemblerMove(&Header0, &Primary)) return 1;
+    if (assemblerMove(&Primary, &Number) || assemblerMove(&Header1, &Primary)) return 1;
+
+    AssemblerDescriptor Start = slotDescriptor(Block, 3);
+    if (assemblerReference(REGISTER_GENERIC_PRIMARY, &Start)) return 1;
+
+    uint8_t Result = assemblerYieldCall();
+    _wendigoArithStackTop = SavedTop;
+    return Result;
 }
 
 uint8_t arithIsInFunction(void)
@@ -2364,6 +2436,7 @@ uint8_t arithResolveCalls(void)
 
 void arithReset(void)
 {
+    _wendigoYieldResume = 0xFFFFFFFF;
     _wendigoIsInFunction = 0;
     _wendigoLastIf.isValid = 0;
     _wendigoLastFinishedFunction = 0xFFFFFFFF;

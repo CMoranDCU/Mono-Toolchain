@@ -92,9 +92,11 @@ static uint8_t statementFields(uint8_t Opcode)
         case STATEMENT_CHANGEGLOBAL:
             return FIELD_SIGNATURE | FIELD_PAYLOAD;
 
+        case STATEMENT_YIELD:
+            return FIELD_SIGNATURE | FIELD_PAYLOAD;
+
         case STATEMENT_FUNCRETURN:
         case STATEMENT_FUNCCALL:
-        case STATEMENT_YIELD:
         case STATEMENT_CONDITIONALIF:
         case STATEMENT_CONDITIONALWHILE:
         case STATEMENT_CONDITIONALFOR:
@@ -119,6 +121,28 @@ static uint32_t readWord(int8_t* Bytes)
 {
     uint8_t* Data = (uint8_t*)Bytes;
     return (uint32_t)Data[0] | ((uint32_t)Data[1] << 8) | ((uint32_t)Data[2] << 16) | ((uint32_t)Data[3] << 24);
+}
+
+//Whether the program has a YIELD (it then gets the switching routines, before any function).
+static uint8_t containsYield(int8_t* Input, uint32_t Size)
+{
+    for (uint32_t x = 3; x < Size;)
+    {
+        uint8_t Opcode = (uint8_t)Input[x++];
+        if (Opcode == STATEMENT_YIELD) return 1;
+
+        uint8_t Fields = statementFields(Opcode);
+        if (Fields == FIELD_INVALID) return 0;
+        if (Fields & FIELD_SIGNATURE) x += 4;
+        if (Fields & FIELD_TYPE) x += 4;
+        if (Fields & FIELD_PAYLOAD)
+        {
+            if (x + 2 > Size) return 0;
+            x += 2 + (uint32_t)((uint8_t)Input[x] | ((uint8_t)Input[x + 1] << 8));
+        }
+    }
+
+    return 0;
 }
 
 //Statements that open a block themselves: a CREATEBLOCK straight after them is skipped.
@@ -163,6 +187,12 @@ uint8_t _wendigoGenerateAssembly(WILDescriptor* WILDetails, AllocatorDescriptor*
     int8_t* Input = WILDetails->WILInputBuffer;
     uint32_t Size = WILDetails->WILInputBufferSize;
     uint8_t PreviousOpcode = 0;
+
+    if (containsYield(Input, Size) && arithYieldRuntime())
+    {
+        endArith(WILDetails);
+        return 0x69;
+    }
 
     for (uint32_t x = 3; x < Size;)
     {

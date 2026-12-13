@@ -892,9 +892,17 @@ static uint8_t sectionTarget(uint8_t Section)
 
 //x86-64: lea Register, [rip + Section + Offset] (disp32 filled in later).
 //x86: mov Register, imm32 (absolute address; REL keeps the offset in the immediate).
+//Destination (hardware register) = address of Section + Offset.
+static void emitDataAddress(uint8_t Destination, uint8_t Section, uint32_t Offset);
+
 uint8_t x64JITLoadAddress(uint8_t Register, uint8_t Section, uint32_t Offset)
 {
-	uint8_t Destination = registerListToConstant(Register);
+	emitDataAddress(registerListToConstant(Register), Section, Offset);
+	return takeStatus();
+}
+
+static void emitDataAddress(uint8_t Destination, uint8_t Section, uint32_t Offset)
+{
 	uint32_t Start = _wendigoAssemblerTextBufferLength;
 
 	if (Legacy)
@@ -903,7 +911,7 @@ uint8_t x64JITLoadAddress(uint8_t Register, uint8_t Section, uint32_t Offset)
 		emitImmediate32(Offset);
 
 		if (assemblerAddRelocation(Start, 1, RELOCATION_ADDRESS_ABS32, sectionTarget(Section), Offset)) _x64Failed = 1;
-		return takeStatus();
+		return;
 	}
 
 	emitPrefixes(0, 1, Destination, 0, 0);
@@ -913,7 +921,6 @@ uint8_t x64JITLoadAddress(uint8_t Register, uint8_t Section, uint32_t Offset)
 
 	uint8_t Field = (uint8_t)(_wendigoAssemblerTextBufferLength - 4 - Start);
 	if (assemblerAddRelocation(Start, Field, RELOCATION_ADDRESS_PCREL32, sectionTarget(Section), Offset)) _x64Failed = 1;
-	return takeStatus();
 }
 
 //Functions.
@@ -1073,6 +1080,152 @@ uint8_t x64JITNop(uint32_t Bytes)
 }
 
 //JIT: fills in a relocation now that the final addresses are known.
+/*
+	YIELD routines (see Assembler.h). Layout, so that every jump goes back to a known place:
+
+		Continue:	mov rsp, rax				(the program's saved stack)
+		Restore:	pop callee-saved; ret		(host: return from resume; program: back after YIELD)
+		Switch:		rcx = context; context.Block = rax; context.Continue = [rsp]; push callee-saved;
+					context.ProgramStack = rsp; rsp = context.HostStack; eax = 1; jmp Restore
+		Resume:		push callee-saved; slot = context; context.HostStack = rsp;
+					if (context.ProgramStack) { rax = it; jmp Continue }
+					rsp = context.StackTop; call context.Entry
+					context.Result = rax; Finished = 1; ProgramStack = 0;
+					rsp = context.HostStack; eax = 0; jmp Restore
+
+	Callee-saved: rbp rbx r12-r15 (System V; Windows adds rdi rsi), x86 ebp ebx esi edi.
+	Floating point callee-saved registers (xmm6-15 on Windows) are never used by the
+	program's own code, so they hold the host's values throughout.
+*/
+static uint32_t YieldSwitch = 0;
+
+static const uint8_t* savedRegisters(uint8_t* Count)
+{
+	static const uint8_t X86[] = { X64_RBP, X64_RBX, X64_RSI, X64_RDI };
+#ifdef _WIN32
+	static const uint8_t X64[] = { X64_RBP, X64_RBX, X64_RSI, X64_RDI, 12, 13, 14, 15 };
+#else
+	static const uint8_t X64[] = { X64_RBP, X64_RBX, 12, 13, 14, 15 };
+#endif
+	*Count = Legacy ? sizeof X86 : sizeof X64;
+	return Legacy ? X86 : X64;
+}
+
+static void pushSaved(void)
+{
+	uint8_t Count = 0;
+	const uint8_t* Registers = savedRegisters(&Count);
+	for (uint8_t x = 0; x < Count; x++) emitPush(Registers[x]);
+}
+
+static void popSaved(void)
+{
+	uint8_t Count = 0;
+	const uint8_t* Registers = savedRegisters(&Count);
+	for (uint8_t x = Count; x > 0; x--) emitPop(Registers[x - 1]);
+}
+
+static void loadWord(uint8_t Destination, uint8_t Base, uint32_t Word)
+{
+	uint32_t Size = Legacy ? 4 : 8;
+	emitLoad(Destination, Legacy ? 2 : 3, 0, !Legacy, Base, (int32_t)(Word * Size));
+}
+
+static void storeWord(uint8_t Source, uint8_t Base, uint32_t Word)
+{
+	uint32_t Size = Legacy ? 4 : 8;
+	emitStore(Source, Legacy ? 2 : 3, Base, (int32_t)(Word * Size));
+}
+
+uint8_t x64JITYieldRuntime(uint32_t ContextSlot, uint32_t* ResumeLocation)
+{
+	uint8_t Wide = !Legacy;
+
+	uint32_t Continue = _wendigoAssemblerTextBufferLength;
+	emitMoveRegister(Wide, X64_RSP, X64_RAX);
+
+	uint32_t Restore = _wendigoAssemblerTextBufferLength;
+	popSaved();
+	emitByte(X64RETURN_NEAR);
+
+	//Switch: from YIELD, block in rax.
+	YieldSwitch = _wendigoAssemblerTextBufferLength;
+	emitDataAddress(X64_RCX, SECTION_BSS, ContextSlot);
+	loadWord(X64_RCX, X64_RCX, 0);
+	storeWord(X64_RAX, X64_RCX, CONTEXT_BLOCK);
+	loadWord(X64_RDX, X64_RSP, 0);
+	storeWord(X64_RDX, X64_RCX, CONTEXT_CONTINUE);
+	pushSaved();
+	storeWord(X64_RSP, X64_RCX, CONTEXT_PROGRAM_STACK);
+	loadWord(X64_RSP, X64_RCX, CONTEXT_HOST_STACK);
+	emitMoveImmediate(X64_RAX, 1, 0, 0);
+	x64JITBranch(CONDITION_ALWAYS, Restore);
+
+	//Resume(context): System V rdi, Windows rcx, x86 on the stack.
+	*ResumeLocation = _wendigoAssemblerTextBufferLength;
+	pushSaved();
+
+	uint8_t Context = X64_RDI;
+#ifdef _WIN32
+	Context = X64_RCX;
+#endif
+	if (Legacy)
+	{
+		uint8_t Count = 0;
+		savedRegisters(&Count);
+		Context = X64_RCX;
+		emitLoad(X64_RCX, 2, 0, 0, X64_RSP, 4 * Count + 4);
+	}
+
+	emitDataAddress(X64_RAX, SECTION_BSS, ContextSlot);
+	storeWord(Context, X64_RAX, 0);
+	storeWord(X64_RSP, Context, CONTEXT_HOST_STACK);
+
+	//Paused: back to where it yielded.
+	loadWord(X64_RAX, Context, CONTEXT_PROGRAM_STACK);
+	emitPrefixes(0, Wide, X64_RAX, X64_RAX, 0);
+	emitByte(0x85);
+	emitModRMRegister(X64_RAX, X64_RAX);
+	x64JITBranch(CONDITION_NOTEQUAL, Continue);
+
+	//First time: the entry function on the program's stack.
+	loadWord(X64_RSP, Context, CONTEXT_STACK_TOP);
+	if (assemblerABI.ShadowSpace)
+	{
+		emitPrefixes(0, 1, 0, X64_RSP, 0);
+		emitByte(0x83);
+		emitModRMRegister(5, X64_RSP);
+		emitByte((uint8_t)assemblerABI.ShadowSpace);
+	}
+
+	emitPrefixes(0, 0, 0, Context, 0);
+	emitByte(0xFF);
+	emitModRMMemory(2, Context, (int32_t)(CONTEXT_ENTRY * (Legacy ? 4 : 8)));
+
+	//It returned: record the result and finish.
+	emitMoveRegister(Wide, X64_RDX, X64_RAX);
+	emitDataAddress(X64_RCX, SECTION_BSS, ContextSlot);
+	loadWord(X64_RCX, X64_RCX, 0);
+	storeWord(X64_RDX, X64_RCX, CONTEXT_RESULT);
+	emitMoveImmediate(X64_RDX, 1, 0, 0);
+	storeWord(X64_RDX, X64_RCX, CONTEXT_FINISHED);
+	emitMoveImmediate(X64_RDX, 0, 0, 0);
+	storeWord(X64_RDX, X64_RCX, CONTEXT_PROGRAM_STACK);
+	loadWord(X64_RSP, X64_RCX, CONTEXT_HOST_STACK);
+	emitMoveImmediate(X64_RAX, 0, 0, 0);
+	x64JITBranch(CONDITION_ALWAYS, Restore);
+
+	return takeStatus();
+}
+
+//call Switch (block address in rax)
+uint8_t x64JITYieldCall(void)
+{
+	emitByte(X64CALL_REL32);
+	emitImmediate32((uint32_t)(YieldSwitch - (_wendigoAssemblerTextBufferLength + 4)));
+	return takeStatus();
+}
+
 uint8_t x64JITPatchRelocation(RelocationDescriptor* Relocation, uint64_t Target, uint64_t Place)
 {
 	uint32_t Field = Relocation->Location + Relocation->Field;
@@ -1554,6 +1707,8 @@ static void installCommon(void)
 	assemblerReturn = x64JITReturn;
 	assemblerCall = x64JITCall;
 	assemblerCallHelper = x64JITCallHelper;
+	assemblerYieldRuntime = x64JITYieldRuntime;
+	assemblerYieldCall = x64JITYieldCall;
 
 	assemblerCMP = x64JITCMP;
 	assemblerBranch = x64JITBranch;

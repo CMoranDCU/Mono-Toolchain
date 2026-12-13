@@ -907,6 +907,91 @@ uint8_t Thumb2JITNop(uint32_t Bytes)
 }
 
 //JIT: fills in a relocation now that the final addresses are known.
+//Thumb (16-bit) loads/stores of word Word: [Rn, #Word * 4]
+#define T16_STR(T, N, Word)	((uint16_t)(0x6000 | ((Word) << 6) | ((N) << 3) | (T)))
+#define T16_LDR(T, N, Word)	((uint16_t)(0x6800 | ((Word) << 6) | ((N) << 3) | (T)))
+
+/*
+	YIELD routines (see Assembler.h). Every jump goes back to a known place:
+
+		Continue:	mov sp, r1
+		Restore:	pop.w {r4-r11, pc}
+		Switch:		r3 = context; Block = r0; Continue = lr; push.w {r4-r11, lr};
+					ProgramStack = sp; sp = HostStack; r0 = 1; b Restore
+		Resume:		push.w {r4-r11, lr}; slot = r0; HostStack = sp;
+					r1 = ProgramStack; bne Continue
+					sp = StackTop; blx Entry; Result = r0; Finished = 1; ProgramStack = 0;
+					sp = HostStack; r0 = 0; b Restore
+*/
+static uint32_t YieldSwitch = 0;
+
+//r3 = the context (from the .bss slot)
+static void loadContext(uint32_t ContextSlot, uint8_t Dereference)
+{
+	uint32_t Start = _wendigoAssemblerTextBufferLength;
+	emitMoveWide(T32_MOVW, 3, 0);
+	emitMoveWide(T32_MOVT, 3, 0);
+	if (assemblerAddRelocation(Start, 0, RELOCATION_ADDRESS_LOW16, RELOCATION_TARGET_BSS, ContextSlot)) _Thumb2Failed = 1;
+	if (assemblerAddRelocation(Start + THUMB32BIT, 0, RELOCATION_ADDRESS_HIGH16, RELOCATION_TARGET_BSS, ContextSlot)) _Thumb2Failed = 1;
+	if (Dereference) emit16(T16_LDR(3, 3, 0));
+}
+
+uint8_t Thumb2JITYieldRuntime(uint32_t ContextSlot, uint32_t* ResumeLocation)
+{
+	uint32_t Continue = _wendigoAssemblerTextBufferLength;
+	emit16(0x468D);										//mov sp, r1
+
+	uint32_t Restore = _wendigoAssemblerTextBufferLength;
+	emit32(0xE8BD, 0x8FF0);								//pop.w {r4-r11, pc}
+
+	YieldSwitch = _wendigoAssemblerTextBufferLength;
+	loadContext(ContextSlot, 1);
+	emit16(T16_STR(0, 3, CONTEXT_BLOCK));
+	emit16(0x4671);										//mov r1, lr
+	emit16(T16_STR(1, 3, CONTEXT_CONTINUE));
+	emit32(0xE92D, 0x4FF0);								//push.w {r4-r11, lr}
+	emit16(0x4669);										//mov r1, sp
+	emit16(T16_STR(1, 3, CONTEXT_PROGRAM_STACK));
+	emit16(T16_LDR(1, 3, CONTEXT_HOST_STACK));
+	emit16(0x468D);
+	emit16(0x2001);										//movs r0, #1
+	Thumb2JITBranch(CONDITION_ALWAYS, Restore);
+
+	*ResumeLocation = _wendigoAssemblerTextBufferLength;
+	emit32(0xE92D, 0x4FF0);
+	loadContext(ContextSlot, 0);
+	emit16(T16_STR(0, 3, 0));
+	emit16(0x4669);
+	emit16(T16_STR(1, 0, CONTEXT_HOST_STACK));
+	emit16(T16_LDR(1, 0, CONTEXT_PROGRAM_STACK));
+	emit16(0x2900);										//cmp r1, #0
+	Thumb2JITBranch(CONDITION_NOTEQUAL, Continue);
+
+	emit16(T16_LDR(1, 0, CONTEXT_STACK_TOP));
+	emit16(0x468D);
+	emit16(T16_LDR(2, 0, CONTEXT_ENTRY));
+	emit16(0x4790);										//blx r2
+
+	loadContext(ContextSlot, 1);
+	emit16(T16_STR(0, 3, CONTEXT_RESULT));
+	emit16(0x2101);										//movs r1, #1
+	emit16(T16_STR(1, 3, CONTEXT_FINISHED));
+	emit16(0x2100);										//movs r1, #0
+	emit16(T16_STR(1, 3, CONTEXT_PROGRAM_STACK));
+	emit16(T16_LDR(1, 3, CONTEXT_HOST_STACK));
+	emit16(0x468D);
+	emit16(0x2000);										//movs r0, #0
+	Thumb2JITBranch(CONDITION_ALWAYS, Restore);
+
+	return takeStatus();
+}
+
+uint8_t Thumb2JITYieldCall(void)
+{
+	emitBranchEncoding(T32_BL_SUFFIX, (int32_t)(YieldSwitch - (_wendigoAssemblerTextBufferLength + THUMB_PC_OFFSET)));
+	return takeStatus();
+}
+
 uint8_t Thumb2JITPatchRelocation(RelocationDescriptor* Relocation, uint64_t Target, uint64_t Place)
 {
 	uint32_t Temp = _wendigoAssemblerTextBufferLength;
@@ -1155,6 +1240,8 @@ uint8_t Thumb2Initialise(void)
 	assemblerReturn = Thumb2JITReturn;
 	assemblerCall = Thumb2JITCall;
 	assemblerCallHelper = Thumb2JITCallHelper;
+	assemblerYieldRuntime = Thumb2JITYieldRuntime;
+	assemblerYieldCall = Thumb2JITYieldCall;
 
 	assemblerCMP = Thumb2JITCMP;
 	assemblerBranch = Thumb2JITBranch;

@@ -233,6 +233,7 @@ uint8_t wendigoCompile(WendigoDescriptor* Descriptor, FreestandingDescriptor* Me
 			else
 			{
 				Descriptor->EntryPoint = Functions[Entry].Location;
+				Descriptor->ResumePoint = _wendigoYieldResume;
 				Result = buildImage(Descriptor, TextSize, RodataSize, DataSize, BSSSize);
 			}
 		}

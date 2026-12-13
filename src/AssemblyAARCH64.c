@@ -773,6 +773,102 @@ static uint32_t readInstruction(uint32_t Location)
 }
 
 //JIT: fills in a relocation now that the final addresses are known.
+/*
+	YIELD routines (see Assembler.h). Every jump goes back to a known place:
+
+		Continue:	mov sp, x9
+		Restore:	ldp x29..x19 (12 registers, x30 included); ret
+		Switch:		x9 = context; Block = x0; Continue = x30; stp x19..x30;
+					ProgramStack = sp; sp = HostStack; x0 = 1; b Restore
+		Resume:		stp x19..x30; slot = x0; HostStack = sp;
+					x9 = ProgramStack; cbnz -> Continue
+					sp = StackTop; blr Entry; Result = x0; Finished = 1; ProgramStack = 0;
+					sp = HostStack; x0 = 0; b Restore
+
+	d8-d15 are never used by the program's own code, so they keep the host's values.
+*/
+static uint32_t YieldSwitch = 0;
+
+#define A64_STP_PRE(A, B)		(0xA9BF0000u | ((uint32_t)(B) << 10) | (31u << 5) | (A))
+#define A64_LDP_POST(A, B)		(0xA8C10000u | ((uint32_t)(B) << 10) | (31u << 5) | (A))
+#define A64_STR(T, N, Word)		(0xF9000000u | ((uint32_t)(Word) << 10) | ((uint32_t)(N) << 5) | (T))
+#define A64_LDR(T, N, Word)		(0xF9400000u | ((uint32_t)(Word) << 10) | ((uint32_t)(N) << 5) | (T))
+#define A64_MOV_FROM_SP(D)		(0x910003E0u | (D))
+#define A64_MOV_TO_SP(N)		(0x9100001Fu | ((uint32_t)(N) << 5))
+#define A64_MOVZ_YIELD(D, Value)		(0xD2800000u | ((uint32_t)(Value) << 5) | (D))
+
+static void pushSaved(void) { for (uint8_t r = 19; r < 31; r += 2) emit(A64_STP_PRE(r, r + 1)); }
+static void popSaved(void) { for (int r = 29; r >= 19; r -= 2) emit(A64_LDP_POST(r, r + 1)); }
+
+//x9 = the context (from the .bss slot)
+static void loadContext(uint32_t ContextSlot, uint8_t Dereference)
+{
+	uint32_t Start = _wendigoAssemblerTextBufferLength;
+	emit(A64_ADRP | 9);
+	emit(A64_ADD_IMMEDIATE | SF_64 | (9u << 5) | 9);
+	if (assemblerAddRelocation(Start, 0, RELOCATION_ADDRESS_PAGE21, RELOCATION_TARGET_BSS, ContextSlot)) _AARCH64Failed = 1;
+	if (assemblerAddRelocation(Start + A64_INSTRUCTION_SIZE, 0, RELOCATION_ADDRESS_LO12, RELOCATION_TARGET_BSS, ContextSlot)) _AARCH64Failed = 1;
+	if (Dereference) emit(A64_LDR(9, 9, 0));
+}
+
+uint8_t AARCH64JITYieldRuntime(uint32_t ContextSlot, uint32_t* ResumeLocation)
+{
+	uint32_t Continue = _wendigoAssemblerTextBufferLength;
+	emit(A64_MOV_TO_SP(9));
+
+	uint32_t Restore = _wendigoAssemblerTextBufferLength;
+	popSaved();
+	emit(0xD65F03C0u);
+
+	//Switch: from YIELD, block in x0, return address in x30.
+	YieldSwitch = _wendigoAssemblerTextBufferLength;
+	loadContext(ContextSlot, 1);
+	emit(A64_STR(0, 9, CONTEXT_BLOCK));
+	emit(A64_STR(30, 9, CONTEXT_CONTINUE));
+	pushSaved();
+	emit(A64_MOV_FROM_SP(10));
+	emit(A64_STR(10, 9, CONTEXT_PROGRAM_STACK));
+	emit(A64_LDR(10, 9, CONTEXT_HOST_STACK));
+	emit(A64_MOV_TO_SP(10));
+	emit(A64_MOVZ_YIELD(0, 1));
+	AARCH64JITBranch(CONDITION_ALWAYS, Restore);
+
+	//Resume(x0 = context)
+	*ResumeLocation = _wendigoAssemblerTextBufferLength;
+	pushSaved();
+	loadContext(ContextSlot, 0);
+	emit(A64_STR(0, 9, 0));
+	emit(A64_MOV_FROM_SP(10));
+	emit(A64_STR(10, 0, CONTEXT_HOST_STACK));
+	emit(A64_LDR(9, 0, CONTEXT_PROGRAM_STACK));
+	emit(0xF100013Fu);										//cmp x9, #0
+	AARCH64JITBranch(CONDITION_NOTEQUAL, Continue);
+
+	emit(A64_LDR(10, 0, CONTEXT_STACK_TOP));
+	emit(A64_MOV_TO_SP(10));
+	emit(A64_LDR(10, 0, CONTEXT_ENTRY));
+	emit(0xD63F0140u);										//blr x10
+
+	loadContext(ContextSlot, 1);
+	emit(A64_STR(0, 9, CONTEXT_RESULT));
+	emit(A64_MOVZ_YIELD(10, 1));
+	emit(A64_STR(10, 9, CONTEXT_FINISHED));
+	emit(A64_STR(31, 9, CONTEXT_PROGRAM_STACK));			//xzr
+	emit(A64_LDR(10, 9, CONTEXT_HOST_STACK));
+	emit(A64_MOV_TO_SP(10));
+	emit(A64_MOVZ_YIELD(0, 0));
+	AARCH64JITBranch(CONDITION_ALWAYS, Restore);
+
+	return takeStatus();
+}
+
+uint8_t AARCH64JITYieldCall(void)
+{
+	int32_t Offset = (int32_t)(YieldSwitch - _wendigoAssemblerTextBufferLength);
+	emit(A64_BL | (((uint32_t)(Offset >> 2)) & 0x3FFFFFF));
+	return takeStatus();
+}
+
 uint8_t AARCH64JITPatchRelocation(RelocationDescriptor* Relocation, uint64_t Target, uint64_t Place)
 {
 	uint32_t Instruction = readInstruction(Relocation->Location);
@@ -1041,6 +1137,8 @@ uint8_t AARCH64Initialise(void)
 	assemblerReturn = AARCH64JITReturn;
 	assemblerCall = AARCH64JITCall;
 	assemblerCallHelper = AARCH64JITCallHelper;
+	assemblerYieldRuntime = AARCH64JITYieldRuntime;
+	assemblerYieldCall = AARCH64JITYieldCall;
 
 	assemblerCMP = AARCH64JITCMP;
 	assemblerBranch = AARCH64JITBranch;

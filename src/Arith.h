@@ -20,7 +20,7 @@
 #define ALI_TYPE_PTR    0b01000000
 #define ALI_TYPE_SGN    0b10000000
 
-#define WENDIGO_MAX_STRINGS     256
+#define WENDIGO_MAX_STRINGS     16384
 #define WENDIGO_MAX_GLOBALS     1024
 
 //Global Data.
@@ -123,6 +123,8 @@ uint8_t arithNameFunction(StatementDescriptor* Statement);
 uint8_t arithDeclareString(StatementDescriptor* Statement);
 uint8_t arithCallFunction(StatementDescriptor* Statement);
 uint8_t arithYield(StatementDescriptor* Statement);
+uint8_t arithYieldRuntime(void);
+extern uint32_t _wendigoYieldResume;
 
 //Patches calls to functions that were defined after the call. Non-zero if a called
 //function was never defined or declared.
