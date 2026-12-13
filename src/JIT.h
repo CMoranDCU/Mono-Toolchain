@@ -1,19 +1,7 @@
 #pragma once
 #include "Includes.h"
-
-#define REGISTER_GENERIC_PRIMARY	0x00
-#define REGISTER_GENERIC_SECONDARY	0x03
-
-#define REGISTER_STACKPOINTER		0x04
-#define REGISTER_STACKBASEPOINTER	0x05
-
-#define REGISTER_FPU_PRIMARY		0x11
-#define REGISTER_FPU_SECONDARY		0x12
-
-#define ASSEMBLER_TYPE_STACKFRAME	0x04
-#define ASSEMBLER_TYPE_VARIABLE		0x03
-#define ASSEMBLER_TYPE_REGISTER		0x02
-#define ASSEMBLER_TYPE_IMMEDIATE	0x01
+#include "Assembler.h"
 
 
-void initJIT(void);
+//Returns non-zero if the selected architecture has no backend.
+uint8_t initAssembler(WILDescriptor* WILDetails);

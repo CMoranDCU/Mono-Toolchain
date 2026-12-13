@@ -1,15 +1,40 @@
 #include "Includes.h"
-#include "Translate.h"
-#include <time.h>
+#include "Freestanding.h"
 
-//TODO: Expand Return byte to 4 bytes (To accomodate complex data structures)
-//TODO: Fix how parameters are passed onto the stack.
-//TODO: Fix Optimise Statement.
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
 
-int8_t _wendigoGenerate(int8_t Architecture, uint32_t Entry, int8_t Flags, int8_t* InputBuffer, size_t InputBufferSize, int8_t* OutputBuffer, size_t OutputBufferSize)
+static void printUsage(const char* Program)
 {
+    printf("Usage: %s <input.wil> -o <output> [-a ARCH] [-be] [-jit [-base ADDRESS] [-e SIGNATURE|NAME]]\n", Program);
+    printf("  -a     X64 (default), X86, AARCH64, AARCH32, THUMB2, THUMB\n");
+    printf("  -be    big-endian (ARM targets)\n");
+    printf("  -jit   write a raw image instead of an ELF object\n");
+    printf("  -base  address the JIT image will run at (needed for data and absolute addresses)\n");
+    printf("  -e     JIT entry function: a signature or a symbol name (default signature 0)\n");
+}
 
-    return 0;
+static int8_t parseArchitecture(const char* Name, uint8_t* Architecture)
+{
+    static const struct { const char* Name; uint8_t Architecture; } Names[] =
+    {
+        { "X64", ARCH_X64 }, { "x64", ARCH_X64 },
+        { "X86", ARCH_X86 }, { "x86", ARCH_X86 },
+        { "AARCH64", ARCH_AARCH64 }, { "aarch64", ARCH_AARCH64 },
+        { "AARCH32", ARCH_AARCH32 }, { "aarch32", ARCH_AARCH32 },
+        { "THUMB2", ARCH_THUMB2 }, { "thumb2", ARCH_THUMB2 },
+        { "THUMB", ARCH_THUMB }, { "thumb", ARCH_THUMB }, { "THUMB1", ARCH_THUMB }, { "thumb1", ARCH_THUMB },
+    };
+
+    for (size_t x = 0; x < sizeof(Names) / sizeof(Names[0]); x++)
+        if (!strcmp(Name, Names[x].Name))
+        {
+            *Architecture = Names[x].Architecture;
+            return 0;
+        }
+
+    return 1;
 }
 
 int main(int Argc, char** Argv)
@@ -17,85 +42,71 @@ int main(int Argc, char** Argv)
     char* InputLocation = 0;
     char* OutputLocation = 0;
 
-    if(Argc == 1)
-    {
-        printf("Please use --help for help.\n");
-        return 0;
-    }
+    WendigoDescriptor Descriptor = { 0 };
+    Descriptor.Architecture = ARCH_X64;
 
-    if(Argc == 2 && !strcmp(Argv[1], "--help"))
+    for (int x = 1; x < Argc; x++)
     {
-        printf("Provide a Wendigo file and select the Output type, you can also set it to be compiled, JIT compiled, or partially interpreted.\n");
-        printf("An example would be: ./Wendigo.exe Bytecode.wend -a X64 -jit\n");
-        return 0;
-    }
-
-    for (int32_t x = 1; x < Argc; x++)
-    {
-        if (!strcmp("-a", Argv[x]))
+        if (!strcmp("--help", Argv[x]))
         {
-            //Getting Chosen Architecture.
-            if (!strcmp("X86", Argv[x + 1]) || !strcmp("x86", Argv[x + 1]))
+            printUsage(Argv[0]);
+            return 0;
+        }
+
+        if (!strcmp("-a", Argv[x]) && x + 1 < Argc)
+        {
+            if (parseArchitecture(Argv[++x], &Descriptor.Architecture))
             {
-                _wendigoMainGlobalInputArch = ARCH_X86;
-                x++;
-                continue;
-            }
-            else if (!strcmp("X64", Argv[x + 1]) || !strcmp("x64", Argv[x + 1]))
-            {
-                _wendigoMainGlobalInputArch = ARCH_X64;
-                x++;
-                continue;
-            }
-            else if(!strcmp("AARCH32", Argv[x + 1]))
-            {
-                _wendigoMainGlobalInputArch = ARCH_AARCH32;
-                x++;
-                continue;
-            }
-            else if(!strcmp("THUMB2", Argv[x + 1]))
-            {
-                _wendigoMainGlobalInputArch = ARCH_THUMB2;
-                x++;
-                continue;
-            }
-            else
-            {
-                printf("Error, not supported arch.\n");
+                printf("Error, not supported arch: %s\n", Argv[x]);
                 return 1;
             }
-        }
-
-        if(!strcmp("-BE", Argv[x]) || !strcmp("-be", Argv[x]))
-        {
-            _wendigoMainGlobalEndianFlag = FLAG_BIG_ENDIAN;
             continue;
         }
-        
+
+        if (!strcmp("-BE", Argv[x]) || !strcmp("-be", Argv[x]))
+        {
+            Descriptor.Endian = FLAG_BIG_ENDIAN;
+            continue;
+        }
+
         if (!strcmp("-jit", Argv[x]))
         {
-            _wendigoMainGlobalJITFlag = 1;
+            Descriptor.CompilationType = WENDIGO_COMPILE_JIT;
             continue;
         }
 
-        if(!strcmp("-e", Argv[x]))
+        if (!strcmp("-base", Argv[x]) && x + 1 < Argc)
         {
-            _wendigoGlobalJump = atoi(Argv[++x]);
+            Descriptor.hasBaseAddress = 1;
+            Descriptor.BaseAddress = strtoull(Argv[++x], 0, 0);
             continue;
         }
 
-        //Getting Output File.
-        if (!strcmp("-o", Argv[x]))
+        if (!strcmp("-e", Argv[x]) && x + 1 < Argc)
+        {
+            //A number is a signature; anything else is a function's symbol name.
+            char* End = 0;
+            const char* Entry = Argv[++x];
+            Descriptor.EntryPoint = (uint32_t)strtoul(Entry, &End, 0);
+            if (End == Entry || *End) Descriptor.EntryName = Entry;
+            continue;
+        }
+
+        if (!strcmp("-o", Argv[x]) && x + 1 < Argc)
         {
             OutputLocation = Argv[++x];
             continue;
         }
 
         InputLocation = Argv[x];
-        continue;
     }
 
-    if (!InputLocation) return 2;
+    if (!InputLocation || !OutputLocation)
+    {
+        printUsage(Argv[0]);
+        return 2;
+    }
+
     FILE* Input = fopen(InputLocation, "rb");
     if (!Input)
     {
@@ -103,14 +114,50 @@ int main(int Argc, char** Argv)
         return 2;
     }
 
-    if (!OutputLocation) return 2;
-    FILE* Output = fopen(OutputLocation, "wb");
-    _wendigoMainGlobalOutputFile = Output;
+    fseek(Input, 0, SEEK_END);
+    long InputSize = ftell(Input);
+    fseek(Input, 0, SEEK_SET);
 
-    clock_t StartTime = clock();
-    generateAssembly(Input, Output);
-    
+    uint8_t* InputBuffer = (uint8_t*)malloc((size_t)InputSize + 1);
+    if (!InputBuffer || fread(InputBuffer, 1, (size_t)InputSize, Input) != (size_t)InputSize)
+    {
+        printf("Could not read the input file.\n");
+        fclose(Input);
+        return 2;
+    }
+    fclose(Input);
+
+    //Objects and images are at most a small multiple of the input.
+    uint32_t OutputCapacity = (uint32_t)InputSize * 128 + 65536;
+    uint8_t* OutputBuffer = (uint8_t*)calloc(OutputCapacity, 1);
+    if (!OutputBuffer) return 2;
+
+    Descriptor.InputBuffer = InputBuffer;
+    Descriptor.InputBufferSize = (uint32_t)InputSize;
+    Descriptor.OutputBuffer = OutputBuffer;
+    Descriptor.OutputBufferSize = OutputCapacity;
+    Descriptor.SourceName = InputLocation;
+
+    uint8_t Result = wendigoCompile(&Descriptor, 0);
+    printf("Generation Return Value: %X \n", Result);
+
+    //Don't write a broken output file.
+    if (Result) return 1;
+
+    FILE* Output = fopen(OutputLocation, "wb");
+    if (!Output)
+    {
+        printf("Output File could not be created.\n");
+        return 2;
+    }
+
+    fwrite(OutputBuffer, 1, Descriptor.OutputBufferSize, Output);
     fclose(Output);
-    printf("Total Time: %f\n", (double)(clock() - StartTime));
+
+    if (Descriptor.CompilationType == WENDIGO_COMPILE_JIT)
+        printf("Entry point at offset 0x%X, image size %u bytes.\n", Descriptor.EntryPoint, Descriptor.ImageSize);
+
+    free(InputBuffer);
+    free(OutputBuffer);
     return 0;
 }

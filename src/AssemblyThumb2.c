@@ -1,6 +1,5 @@
 #include "AssemblyThumb2.h"
-extern uint32_t _wendigoArithFunctionCount;
-extern uint16_t _wendigoArithFunctionSignature;
+#include "VFP.h"
 extern uint8_t _wendigoMainGlobalEndianFlag;
 
 /*
@@ -9,23 +8,19 @@ extern uint8_t _wendigoMainGlobalEndianFlag;
 	Register mapping (abstract -> ARM):
 		REGISTER_GENERIC_PRIMARY	-> r0
 		REGISTER_GENERIC_SECONDARY	-> r1
-		REGISTER_CONDITIONAL		-> r5	(same as the AArch32 backend)
+		REGISTER_CONDITIONAL		-> r2	(only live between loading a comparison and CMP)
 		REGISTER_STACKBASEPOINTER	-> r7	(Thumb frame pointer)
 		REGISTER_STACKPOINTER		-> r13
-		ARM_LINKREGISTER			-> r14
-		REGISTER_INSTRUCTIONPOINTER	-> r15
 		REGISTER_ARGUMENT_0..3		-> r0..r3 (AAPCS)
-	r12 (ip) is this backend's scratch register, for large immediates, modulus and dereference.
+	r12 (ip) is this backend's scratch register.
+
+	Frame: push {r7, lr}; mov r7, sp. Stack arguments are at [r7 + 8 + 4n].
 
 	32-bit instructions are written as two halfwords, first halfword first. Each halfword goes
 	through assemblerWriteToBuffer() separately, so -be swaps bytes within each halfword.
 
-	Fixed-size encodings: Arith reserves holes with addBlock() that removeBlock() fills in later.
-	add/sub on SP always use ADDW/SUBW (4 bytes, offset 0-4095), and conditional branches are
-	IT + B.W (6 bytes). These sizes match STACK_THUMB2_* in ArithHelper.c.
-
-	Operand sizes: loads and stores honour RegisterSize (byte, halfword, word; 8/16-bit loads
-	zero-extend). Registers are 32-bit, so 64-bit operands are handled as 32-bit.
+	Fixed sizes: add/sub on SP are ADDW/SUBW (4 bytes, 0-4095), conditional branches are
+	IT + B.W (6 bytes), unconditional ones B.W (4 bytes).
 */
 
 //Registers
@@ -49,7 +44,7 @@ enum THUMB2RegisterList
 	R15 = 0b1111
 };
 
-#define ARM_LINKREGISTER	R14
+#define THUMB_FRAMEPOINTER	R7
 #define THUMB_SCRATCH		R12
 
 //THUMB SPECIFIC.
@@ -58,8 +53,14 @@ enum THUMB2RegisterList
 
 #define THUMB_CONDITION_EQ	0b0000
 #define THUMB_CONDITION_NE	0b0001
+#define THUMB_CONDITION_HS	0b0010
+#define THUMB_CONDITION_LO	0b0011
+#define THUMB_CONDITION_HI	0b1000
+#define THUMB_CONDITION_LS	0b1001
+#define THUMB_CONDITION_GE	0b1010
 #define THUMB_CONDITION_LT	0b1011
 #define THUMB_CONDITION_GT	0b1100
+#define THUMB_CONDITION_LE	0b1101
 
 //Single-instruction IT block.
 #define THUMB_MASK_SINGLE	0b1000
@@ -79,8 +80,9 @@ enum THUMB2RegisterList
 #define T16_PUSH			0xB400	//PUSH {reglist, (lr)}
 #define T16_POP				0xBC00	//POP {reglist, (pc)}
 #define T16_IT				0xBF00
-
-#define T16_PUSH_POP_EXTRA	0x0100	//The lr (push) / pc (pop) bit.
+#define T16_NOP				0xBF00
+#define T16_PUSH_FRAME		0xB580	//PUSH {r7, lr}
+#define T16_POP_FRAME		0xBD80	//POP {r7, pc}
 
 //32-bit instructions. (First halfword)
 #define T32_MOVW			0xF240
@@ -98,15 +100,23 @@ enum THUMB2RegisterList
 #define T32_EOR_REGISTER	0xEA80
 #define T32_ADD_REGISTER	0xEB00
 #define T32_SUB_REGISTER	0xEBA0
-#define T32_MOV_SHIFTED		0xEA4F	//MOV/LSL/LSR Rd, Rm, #imm
+#define T32_MOV_SHIFTED		0xEA4F	//MOV/LSL/LSR/ASR Rd, Rm, #imm
 #define T32_MVN_REGISTER	0xEA6F
 
 #define T32_LSL_REGISTER	0xFA00
 #define T32_LSR_REGISTER	0xFA20
+#define T32_ASR_REGISTER	0xFA40
 #define T32_REGISTER_SHIFT_SUFFIX	0xF000
+
+#define T32_SXTH			0xFA0F
+#define T32_UXTH			0xFA1F
+#define T32_SXTB			0xFA4F
+#define T32_UXTB			0xFA5F
+#define T32_EXTEND_SUFFIX	0xF080
 
 #define T32_MUL				0xFB00	//Also MLS, selected in the second halfword.
 #define T32_SDIV			0xFB90
+#define T32_UDIV			0xFBB0
 
 #define T32_STRB			0xF880
 #define T32_STRH			0xF8A0
@@ -114,6 +124,8 @@ enum THUMB2RegisterList
 #define T32_LDRB			0xF890
 #define T32_LDRH			0xF8B0
 #define T32_LDR				0xF8D0
+#define T32_LDRSB			0xF990
+#define T32_LDRSH			0xF9B0
 
 #define T32_STR_PUSH		0xF84D	//STR Rt, [SP, #-4]!
 #define T32_LDR_POP			0xF85D	//LDR Rt, [SP], #4
@@ -127,12 +139,23 @@ enum THUMB2RegisterList
 #define T32_MLS_SUFFIX		0x0010
 #define T32_SHIFT_LSL		0b00
 #define T32_SHIFT_LSR		0b01
+#define T32_SHIFT_ASR		0b10
+
+//Set when an operand cannot be encoded or the text buffer is full. Every public function
+//returns it (and clears it), so Arith sees a non-zero result.
+static uint8_t _Thumb2Failed = 0;
+
+static uint8_t takeStatus(void)
+{
+	uint8_t Status = _Thumb2Failed;
+	_Thumb2Failed = 0;
+	return Status;
+}
 
 #ifdef WENDIGO_FREESTANDING
-	#define THUMB2_ERROR(MESSAGE)
+	#define THUMB2_ERROR(MESSAGE)	{ _Thumb2Failed = 1; }
 #else
-	#define THUMB2_ERROR(MESSAGE)	printf("Thumb2: " MESSAGE "\n"); \
-									exit(1);
+	#define THUMB2_ERROR(MESSAGE)	{ _Thumb2Failed = 1; printf("Thumb2: " MESSAGE "\n"); }
 #endif
 
 static uint8_t registerListToConstant(uint8_t Register)
@@ -140,11 +163,10 @@ static uint8_t registerListToConstant(uint8_t Register)
 	switch (Register) {
 		case REGISTER_GENERIC_PRIMARY:		return R0;
 		case REGISTER_GENERIC_SECONDARY:	return R1;
-		case REGISTER_CONDITIONAL:			return R5;
+		case REGISTER_CONDITIONAL:			return R2;
 
-		case REGISTER_STACKBASEPOINTER:		return R7;
+		case REGISTER_STACKBASEPOINTER:		return THUMB_FRAMEPOINTER;
 		case REGISTER_STACKPOINTER:			return R13;
-		case ARM_LINKREGISTER:				return R14;
 		case REGISTER_INSTRUCTIONPOINTER:	return R15;
 
 		//AAPCS argument registers.
@@ -158,19 +180,18 @@ static uint8_t registerListToConstant(uint8_t Register)
 	return R0;
 }
 
-//RegisterSize is 0..3; some callers pass the raw CALI size flag (4 or 8) instead.
+//RegisterSize is 0..3; registers are 32-bit, so 3 behaves like 2.
 static uint8_t normaliseSize(uint8_t RegisterSize)
 {
-	if (RegisterSize <= 3) return RegisterSize;
-	if (RegisterSize == CALI_DATATYPE_SIZE32) return 2;
-	return 3;
+	if (RegisterSize >= 2) return 2;
+	return RegisterSize;
 }
 
 //Emission.
 static void emit16(uint16_t Halfword)
 {
 	int8_t Buffer[THUMB16BIT] = { (int8_t)(Halfword & 0xFF), (int8_t)(Halfword >> 8) };
-	assemblerWriteToBuffer(Buffer, THUMB16BIT);
+	if (assemblerWriteToBuffer(Buffer, THUMB16BIT)) _Thumb2Failed = 1;
 }
 
 static void emit32(uint16_t First, uint16_t Second)
@@ -213,7 +234,14 @@ static int32_t encodeModifiedImmediate(uint32_t Value)
 //Instructions.
 static void emitMoveRegister(uint8_t Destination, uint8_t Source)
 {
+	if (Destination == Source) return;
 	emit16(T16_MOV_REGISTER | ((Destination >> 3) << 7) | (Source << 3) | (Destination & 0b111));
+}
+
+//MOVW / MOVT with a 16-bit value. (imm4:i:imm3:imm8)
+static void emitMoveWide(uint16_t Opcode, uint8_t Destination, uint16_t Value16)
+{
+	emitWithImmediate12(Opcode | ((Value16 >> 12) & 0xF), (uint16_t)(Destination << 8), Value16 & 0xFFF);
 }
 
 static void emitMoveImmediate(uint8_t Destination, uint32_t Value)
@@ -224,15 +252,9 @@ static void emitMoveImmediate(uint8_t Destination, uint32_t Value)
 		return;
 	}
 
-	//MOVW (lower 16 bits), then MOVT (upper 16 bits) if needed. Same imm4:i:imm3:imm8 split.
-	uint16_t Lower = Value & 0xFFFF;
-	emitWithImmediate12(T32_MOVW | ((Lower >> 12) & 0xF), (uint16_t)(Destination << 8), Lower & 0xFFF);
-
-	if (Value > 0xFFFF)
-	{
-		uint16_t Upper = (uint16_t)(Value >> 16);
-		emitWithImmediate12(T32_MOVT | ((Upper >> 12) & 0xF), (uint16_t)(Destination << 8), Upper & 0xFFF);
-	}
+	//MOVW (lower 16 bits), then MOVT (upper 16 bits) if needed.
+	emitMoveWide(T32_MOVW, Destination, (uint16_t)(Value & 0xFFFF));
+	if (Value > 0xFFFF) emitMoveWide(T32_MOVT, Destination, (uint16_t)(Value >> 16));
 }
 
 //Rd = Rn (op) Rm, 32-bit register form.
@@ -250,10 +272,16 @@ static void emitAddSubImmediate(uint8_t isSubtract, uint8_t Destination, uint8_t
 		return;
 	}
 
-	//Stack adjustments have to fit the 4-byte hole Arith reserves.
+	//Stack adjustments have to fit the 4-byte hole.
 	if (Destination == R13)
 	{
 		THUMB2_ERROR("Stack adjustment larger than 4095 bytes!");
+		return;
+	}
+
+	if (Source == THUMB_SCRATCH && Destination != THUMB_SCRATCH)
+	{
+		THUMB2_ERROR("Immediate needs the scratch register twice!");
 		return;
 	}
 
@@ -280,7 +308,7 @@ static void emitLogical(uint16_t ImmediateOpcode, uint16_t RegisterOpcode, Assem
 
 	if (RHS->Type == ASSEMBLER_TYPE_IMMEDIATE)
 	{
-		int32_t Encoded = encodeModifiedImmediate((uint32_t)RHS->Union.Value);
+		int32_t Encoded = encodeModifiedImmediate(RHS->Union.Value);
 
 		if (Encoded >= 0)
 		{
@@ -288,7 +316,7 @@ static void emitLogical(uint16_t ImmediateOpcode, uint16_t RegisterOpcode, Assem
 			return;
 		}
 
-		emitMoveImmediate(THUMB_SCRATCH, (uint32_t)RHS->Union.Value);
+		emitMoveImmediate(THUMB_SCRATCH, RHS->Union.Value);
 		emitDataProcessingRegister(RegisterOpcode, Destination, Destination, THUMB_SCRATCH);
 		return;
 	}
@@ -297,24 +325,32 @@ static void emitLogical(uint16_t ImmediateOpcode, uint16_t RegisterOpcode, Assem
 	return;
 }
 
-//Loads/stores relative to a base register. Offset must be 0..4095.
-static void emitMemory(uint16_t Opcode, uint8_t Register, uint8_t Base, uint32_t Offset)
+//Loads/stores relative to a base register. Offsets above 4095 go through the scratch
+//register (which must not be Register for stores).
+static void emitMemory(uint16_t Opcode, uint8_t isLoad, uint8_t Register, uint8_t Base, uint32_t Offset)
 {
 	if (Offset > THUMB_MAX_IMMEDIATE12)
 	{
-		THUMB2_ERROR("Stack offset larger than 4095 bytes!");
-		return;
+		if (!isLoad && Register == THUMB_SCRATCH)
+		{
+			THUMB2_ERROR("Stack offset too large for a store from the scratch register!");
+			return;
+		}
+
+		emitAddSubImmediate(0, THUMB_SCRATCH, Base, Offset);
+		Base = THUMB_SCRATCH;
+		Offset = 0;
 	}
 
 	emit32(Opcode | Base, (uint16_t)((Register << 12) | Offset));
 }
 
-static uint16_t loadOpcode(uint8_t Size)
+static uint16_t loadOpcode(uint8_t Size, uint8_t isSigned)
 {
 	switch (normaliseSize(Size))
 	{
-		case 0: return T32_LDRB;
-		case 1: return T32_LDRH;
+		case 0: return isSigned ? T32_LDRSB : T32_LDRB;
+		case 1: return isSigned ? T32_LDRSH : T32_LDRH;
 		default: return T32_LDR;
 	}
 }
@@ -334,12 +370,12 @@ static uint8_t operandToRegister(AssemblerDescriptor* RHS)
 {
 	if (RHS->Type == ASSEMBLER_TYPE_REGISTER) return registerListToConstant(RHS->Union.Register);
 
-	emitMoveImmediate(THUMB_SCRATCH, (uint32_t)RHS->Union.Value);
+	emitMoveImmediate(THUMB_SCRATCH, RHS->Union.Value);
 	return THUMB_SCRATCH;
 }
 
 //B / BL encoding of a branch from the current position. Offset is relative to PC.
-static void emitBranch(uint16_t Suffix, int32_t Offset)
+static void emitBranchEncoding(uint16_t Suffix, int32_t Offset)
 {
 	uint32_t Value = (uint32_t)Offset;
 
@@ -356,31 +392,46 @@ static void emitBranch(uint16_t Suffix, int32_t Offset)
 	emit32(First, Second);
 }
 
-void Thumb2JITMove(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITMove(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	if(LHS->Type == ASSEMBLER_TYPE_REGISTER)
 	{
 		uint8_t Destination = registerListToConstant(LHS->Union.Register);
 
-		//MOV Rd, Rm
-		if(RHS->Type == ASSEMBLER_TYPE_REGISTER)
+		switch (RHS->Type)
 		{
-			emitMoveRegister(Destination, registerListToConstant(RHS->Union.Register));
-			return;
-		}
+			//MOV Rd, Rm (extending when the source is narrower)
+			case ASSEMBLER_TYPE_REGISTER:
+			{
+				uint8_t Source = registerListToConstant(RHS->Union.Register);
+				uint8_t SourceSize = normaliseSize(RHS->RegisterSize);
 
-		//MOVS / MOVW / MOVW + MOVT
-		if(RHS->Type == ASSEMBLER_TYPE_IMMEDIATE)
-		{
-			emitMoveImmediate(Destination, (uint32_t)RHS->Union.Value);
-			return;
-		}
+				if (SourceSize < normaliseSize(LHS->RegisterSize))
+				{
+					uint16_t Opcode = 0;
+					if (SourceSize == 0) Opcode = RHS->isSigned ? T32_SXTB : T32_UXTB;
+					else Opcode = RHS->isSigned ? T32_SXTH : T32_UXTH;
 
-		//LDR Rt, [SP, #offset]
-		if(RHS->Type == ASSEMBLER_TYPE_VARIABLE)
-		{
-			emitMemory(loadOpcode(RHS->RegisterSize), Destination, R13, (uint32_t)RHS->Union.Value);
-			return;
+					emit32(Opcode, (uint16_t)(T32_EXTEND_SUFFIX | (Destination << 8) | Source));
+				}
+				else emitMoveRegister(Destination, Source);
+				return takeStatus();
+			}
+
+			//MOVS / MOVW / MOVW + MOVT
+			case ASSEMBLER_TYPE_IMMEDIATE:
+				emitMoveImmediate(Destination, RHS->Union.Value);
+				return takeStatus();
+
+			//LDR Rt, [SP, #offset]
+			case ASSEMBLER_TYPE_VARIABLE:
+				emitMemory(loadOpcode(RHS->RegisterSize, RHS->isSigned), 1, Destination, R13, RHS->Union.Value);
+				return takeStatus();
+
+			//LDR Rt, [r7, #offset]: incoming stack argument.
+			case ASSEMBLER_TYPE_ARGUMENT:
+				emitMemory(loadOpcode(RHS->RegisterSize, RHS->isSigned), 1, Destination, THUMB_FRAMEPOINTER, RHS->Union.Value);
+				return takeStatus();
 		}
 	}
 	else if(LHS->Type == ASSEMBLER_TYPE_VARIABLE)
@@ -388,24 +439,16 @@ void Thumb2JITMove(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 		//STR Rt, [SP, #offset]
 		if(RHS->Type == ASSEMBLER_TYPE_REGISTER)
 		{
-			emitMemory(storeOpcode(LHS->RegisterSize), registerListToConstant(RHS->Union.Register), R13, (uint32_t)LHS->Union.Value);
-			return;
-		}
-
-		//Through the scratch register.
-		if(RHS->Type == ASSEMBLER_TYPE_IMMEDIATE)
-		{
-			emitMoveImmediate(THUMB_SCRATCH, (uint32_t)RHS->Union.Value);
-			emitMemory(storeOpcode(LHS->RegisterSize), THUMB_SCRATCH, R13, (uint32_t)LHS->Union.Value);
-			return;
+			emitMemory(storeOpcode(LHS->RegisterSize), 0, registerListToConstant(RHS->Union.Register), R13, LHS->Union.Value);
+			return takeStatus();
 		}
 	}
 
 	THUMB2_ERROR("No suitable operand types for Thumb2JITMove!");
-	return;
+	return takeStatus();
 }
 
-void Thumb2JITAdd(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITAdd(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	if(LHS->Type == ASSEMBLER_TYPE_REGISTER)
 	{
@@ -416,21 +459,21 @@ void Thumb2JITAdd(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 		{
 			uint8_t Source = registerListToConstant(RHS->Union.Register);
 			emit16(T16_ADD_REGISTER | ((Destination >> 3) << 7) | (Source << 3) | (Destination & 0b111));
-			return;
+			return takeStatus();
 		}
 
 		if(RHS->Type == ASSEMBLER_TYPE_IMMEDIATE)
 		{
-			emitAddSubImmediate(0, Destination, Destination, (uint32_t)RHS->Union.Value);
-			return;
+			emitAddSubImmediate(0, Destination, Destination, RHS->Union.Value);
+			return takeStatus();
 		}
 	}
 
 	THUMB2_ERROR("No suitable operand types for Thumb2JITAdd!");
-	return;
+	return takeStatus();
 }
 
-void Thumb2JITSub(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITSub(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	if(LHS->Type == ASSEMBLER_TYPE_REGISTER)
 	{
@@ -440,22 +483,22 @@ void Thumb2JITSub(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 		if(RHS->Type == ASSEMBLER_TYPE_REGISTER)
 		{
 			emitDataProcessingRegister(T32_SUB_REGISTER, Destination, Destination, registerListToConstant(RHS->Union.Register));
-			return;
+			return takeStatus();
 		}
 
 		if(RHS->Type == ASSEMBLER_TYPE_IMMEDIATE)
 		{
-			emitAddSubImmediate(1, Destination, Destination, (uint32_t)RHS->Union.Value);
-			return;
+			emitAddSubImmediate(1, Destination, Destination, RHS->Union.Value);
+			return takeStatus();
 		}
 	}
 
 	THUMB2_ERROR("No suitable operand types for Thumb2JITSub!");
-	return;
+	return takeStatus();
 }
 
 //MUL Rd, Rn, Rm: LHS = LHS * RHS.
-void Thumb2JITMul(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITMul(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	if(LHS->Type == ASSEMBLER_TYPE_REGISTER && (RHS->Type == ASSEMBLER_TYPE_REGISTER || RHS->Type == ASSEMBLER_TYPE_IMMEDIATE))
 	{
@@ -463,31 +506,31 @@ void Thumb2JITMul(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 		uint8_t Source = operandToRegister(RHS);
 
 		emit32(T32_MUL | Destination, (uint16_t)(0xF000 | (Destination << 8) | Source));
-		return;
+		return takeStatus();
 	}
 
 	THUMB2_ERROR("No suitable operand types for Thumb2JITMul!");
-	return;
+	return takeStatus();
 }
 
-//SDIV Rd, Rn, Rm: LHS = LHS / RHS. (Signed, like the AArch32 backend)
-void Thumb2JITDiv(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+//SDIV/UDIV Rd, Rn, Rm: LHS = LHS / RHS.
+uint8_t Thumb2JITDiv(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	if(LHS->Type == ASSEMBLER_TYPE_REGISTER && (RHS->Type == ASSEMBLER_TYPE_REGISTER || RHS->Type == ASSEMBLER_TYPE_IMMEDIATE))
 	{
 		uint8_t Destination = registerListToConstant(LHS->Union.Register);
 		uint8_t Source = operandToRegister(RHS);
 
-		emit32(T32_SDIV | Destination, (uint16_t)(0xF0F0 | (Destination << 8) | Source));
-		return;
+		emit32((LHS->isSigned ? T32_SDIV : T32_UDIV) | Destination, (uint16_t)(0xF0F0 | (Destination << 8) | Source));
+		return takeStatus();
 	}
 
 	THUMB2_ERROR("No suitable operand types for Thumb2JITDiv!");
-	return;
+	return takeStatus();
 }
 
-//LHS = LHS - (LHS / RHS) * RHS, via SDIV r12 then MLS.
-void Thumb2JITMod(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+//LHS = LHS - (LHS / RHS) * RHS, via SDIV/UDIV r12 then MLS.
+uint8_t Thumb2JITMod(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	//The quotient needs the scratch register, so the divisor must already be in a register.
 	if(LHS->Type == ASSEMBLER_TYPE_REGISTER && RHS->Type == ASSEMBLER_TYPE_REGISTER)
@@ -495,38 +538,37 @@ void Thumb2JITMod(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 		uint8_t Dividend = registerListToConstant(LHS->Union.Register);
 		uint8_t Divisor = registerListToConstant(RHS->Union.Register);
 
-		//SDIV r12, Dividend, Divisor
-		emit32(T32_SDIV | Dividend, (uint16_t)(0xF0F0 | (THUMB_SCRATCH << 8) | Divisor));
+		emit32((LHS->isSigned ? T32_SDIV : T32_UDIV) | Dividend, (uint16_t)(0xF0F0 | (THUMB_SCRATCH << 8) | Divisor));
 
 		//MLS Dividend, r12, Divisor, Dividend
 		emit32(T32_MUL | THUMB_SCRATCH, (uint16_t)((Dividend << 12) | (Dividend << 8) | T32_MLS_SUFFIX | Divisor));
-		return;
+		return takeStatus();
 	}
 
 	THUMB2_ERROR("No suitable operand types for Thumb2JITMod!");
-	return;
+	return takeStatus();
 }
 
-void Thumb2JITOR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITOR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	emitLogical(T32_ORR_IMMEDIATE, T32_ORR_REGISTER, LHS, RHS);
-	return;
+	return takeStatus();
 }
 
-void Thumb2JITXOR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITXOR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	emitLogical(T32_EOR_IMMEDIATE, T32_EOR_REGISTER, LHS, RHS);
-	return;
+	return takeStatus();
 }
 
-void Thumb2JITAND(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITAND(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	emitLogical(T32_AND_IMMEDIATE, T32_AND_REGISTER, LHS, RHS);
-	return;
+	return takeStatus();
 }
 
 //LHS = ~RHS
-void Thumb2JITNOT(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITNOT(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	if (LHS->Type == ASSEMBLER_TYPE_REGISTER)
 	{
@@ -535,21 +577,21 @@ void Thumb2JITNOT(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 		if (RHS->Type == ASSEMBLER_TYPE_REGISTER)
 		{
 			emit32(T32_MVN_REGISTER, (uint16_t)((Destination << 8) | registerListToConstant(RHS->Union.Register)));
-			return;
+			return takeStatus();
 		}
 
 		if (RHS->Type == ASSEMBLER_TYPE_IMMEDIATE)
 		{
-			emitMoveImmediate(Destination, ~(uint32_t)RHS->Union.Value);
-			return;
+			emitMoveImmediate(Destination, ~RHS->Union.Value);
+			return takeStatus();
 		}
 	}
 
 	THUMB2_ERROR("No suitable operand types for Thumb2JITNOT!");
-	return;
+	return takeStatus();
 }
 
-//LSL/LSR by an immediate or a register.
+//LSL/LSR/ASR by an immediate or a register.
 static void emitShift(uint8_t ShiftType, uint16_t RegisterOpcode, AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	if (LHS->Type != ASSEMBLER_TYPE_REGISTER)
@@ -562,21 +604,28 @@ static void emitShift(uint8_t ShiftType, uint16_t RegisterOpcode, AssemblerDescr
 
 	if (RHS->Type == ASSEMBLER_TYPE_REGISTER)
 	{
-		//LSL.W/LSR.W Rd, Rn, Rm. (Second halfword is 1111 Rd 0000 Rm)
+		//LSL.W/LSR.W/ASR.W Rd, Rn, Rm. (Second halfword is 1111 Rd 0000 Rm)
 		emit32(RegisterOpcode | Destination, (uint16_t)(T32_REGISTER_SHIFT_SUFFIX | (Destination << 8) | registerListToConstant(RHS->Union.Register)));
 		return;
 	}
 
 	if (RHS->Type == ASSEMBLER_TYPE_IMMEDIATE)
 	{
-		size_t Amount = RHS->Union.Value;
+		uint32_t Amount = RHS->Union.Value;
 
-		//Shifting by 0 changes nothing. 32 or more clears the register.
+		//Shifting by 0 changes nothing.
 		if (!Amount) return;
+
+		//32 or more: LSL/LSR clear the register; ASR fills it with the sign (ASR #32 = imm5 0).
 		if (Amount >= 32)
 		{
-			emitMoveImmediate(Destination, 0);
-			return;
+			if (ShiftType != T32_SHIFT_ASR)
+			{
+				emitMoveImmediate(Destination, 0);
+				return;
+			}
+
+			Amount = 0;
 		}
 
 		//MOV.W Rd, Rm, <shift> #imm5. (imm5 = imm3:imm2)
@@ -589,115 +638,193 @@ static void emitShift(uint8_t ShiftType, uint16_t RegisterOpcode, AssemblerDescr
 	return;
 }
 
-void Thumb2JITSHL(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITSHL(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	emitShift(T32_SHIFT_LSL, T32_LSL_REGISTER, LHS, RHS);
-	return;
+	return takeStatus();
 }
 
-//Logical shift right.
-void Thumb2JITSHR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+//Right shift: arithmetic when signed, logical otherwise.
+uint8_t Thumb2JITSHR(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
-	emitShift(T32_SHIFT_LSR, T32_LSR_REGISTER, LHS, RHS);
-	return;
+	if (LHS->isSigned) emitShift(T32_SHIFT_ASR, T32_ASR_REGISTER, LHS, RHS);
+	else emitShift(T32_SHIFT_LSR, T32_LSR_REGISTER, LHS, RHS);
+	return takeStatus();
 }
 
 //Pointers.
 //Register = SP + Descriptor offset. (Address of a stack variable)
-void Thumb2JITReference(uint8_t Register, AssemblerDescriptor* Descriptor)
+uint8_t Thumb2JITReference(uint8_t Register, AssemblerDescriptor* Descriptor)
 {
-	emitAddSubImmediate(0, registerListToConstant(Register), R13, (uint32_t)Descriptor->Union.Value);
-	return;
+	emitAddSubImmediate(0, registerListToConstant(Register), R13, Descriptor->Union.Value);
+	return takeStatus();
 }
 
-//*(pointer stored at SP + Descriptor offset) = Register, using Descriptor's size.
-void Thumb2JITDereference(uint8_t Register, AssemblerDescriptor* Descriptor)
+uint8_t Thumb2JITLoadIndirect(uint8_t Register, uint8_t Address, uint8_t Size, uint8_t isSigned, uint8_t Width)
 {
-	emitMemory(T32_LDR, THUMB_SCRATCH, R13, (uint32_t)Descriptor->Union.Value);
-	emitMemory(storeOpcode(Descriptor->RegisterSize), registerListToConstant(Register), THUMB_SCRATCH, 0);
-	return;
+	emitMemory(loadOpcode(Size, isSigned), 1, registerListToConstant(Register), registerListToConstant(Address), 0);
+	return takeStatus();
 }
 
-//BL to the function's location.
-void Thumb2JITCall(uint32_t FunctionSignature)
+uint8_t Thumb2JITStoreIndirect(uint8_t Register, uint8_t Address, uint8_t Size)
 {
-	int32_t Offset = (int32_t)(Functions[FunctionSignature].Location - (_wendigoAssemblerTextBufferLength + THUMB_PC_OFFSET));
-
-	emitBranch(T32_BL_SUFFIX, Offset);
-	return;
+	emitMemory(storeOpcode(Size), 0, registerListToConstant(Register), registerListToConstant(Address), 0);
+	return takeStatus();
 }
 
-//POP {pc}: returns through the link register saved by Thumb2JITPush(REGISTER_STACKPOINTER).
-void Thumb2JITReturn(void)
+static uint8_t sectionTarget(uint8_t Section)
 {
-	emit16(T16_POP | T16_PUSH_POP_EXTRA);
-	return;
+	switch (Section)
+	{
+		case SECTION_DATA:	return RELOCATION_TARGET_DATA;
+		case SECTION_BSS:	return RELOCATION_TARGET_BSS;
+	}
+
+	return RELOCATION_TARGET_RODATA;
 }
 
-//Arith calls Push(REGISTER_STACKPOINTER) once on function entry to save the caller's frame.
-//Thumb cannot push SP, and what the epilogue needs is the return address, so save lr;
-//Thumb2JITReturn pops it straight into pc. Registers are 32-bit, so RegisterSize is ignored.
-void Thumb2JITPush(uint8_t Register, uint8_t RegisterSize)
+//MOVW/MOVT Register, #(Section + Offset), always both. The addend sits in each immediate.
+uint8_t Thumb2JITLoadAddress(uint8_t Register, uint8_t Section, uint32_t Offset)
 {
-	uint8_t Source = (Register == REGISTER_STACKPOINTER) ? ARM_LINKREGISTER : registerListToConstant(Register);
+	if (Offset > 0x7FFF)
+	{
+		THUMB2_ERROR("Data offset too large for an in-place addend!");
+		return takeStatus();
+	}
+
+	uint8_t Destination = registerListToConstant(Register);
+	uint32_t Start = _wendigoAssemblerTextBufferLength;
+
+	emitMoveWide(T32_MOVW, Destination, (uint16_t)Offset);
+	emitMoveWide(T32_MOVT, Destination, (uint16_t)Offset);
+
+	if (assemblerAddRelocation(Start, 0, RELOCATION_ADDRESS_LOW16, sectionTarget(Section), Offset)) _Thumb2Failed = 1;
+	if (assemblerAddRelocation(Start + THUMB32BIT, 0, RELOCATION_ADDRESS_HIGH16, sectionTarget(Section), Offset)) _Thumb2Failed = 1;
+	return takeStatus();
+}
+
+//External functions and functions not generated yet get a relocation (R_ARM_THM_CALL).
+//REL relocations keep the addend in the instruction: BL to itself encodes -4.
+/*
+	Call outside the code (external function or runtime helper). JIT images load the
+	absolute address (bit 0 set for Thumb targets):
+		movw r12, #lo; movt r12, #hi; blx r12
+*/
+static void emitFarCall(uint8_t Target, uint32_t Value)
+{
+	uint32_t Start = _wendigoAssemblerTextBufferLength;
+
+	if (_wendigoMainGlobalJITFlag)
+	{
+		emitMoveWide(T32_MOVW, THUMB_SCRATCH, 0);
+		emitMoveWide(T32_MOVT, THUMB_SCRATCH, 0);
+		emit16((uint16_t)(0x4780 | (THUMB_SCRATCH << 3)));
+
+		if (assemblerAddRelocation(Start, 0, RELOCATION_ADDRESS_LOW16, Target, Value)) _Thumb2Failed = 1;
+		if (assemblerAddRelocation(Start + THUMB32BIT, 0, RELOCATION_ADDRESS_HIGH16, Target, Value)) _Thumb2Failed = 1;
+		return;
+	}
+
+	emitBranchEncoding(T32_BL_SUFFIX, -THUMB_PC_OFFSET);
+	if (assemblerAddRelocation(Start, 0, RELOCATION_CALL, Target, Value)) _Thumb2Failed = 1;
+}
+
+uint8_t Thumb2JITCallHelper(uint32_t Helper)
+{
+	emitFarCall(RELOCATION_TARGET_HELPER, Helper);
+	return takeStatus();
+}
+
+uint8_t Thumb2JITCall(uint32_t FunctionSignature)
+{
+	FunctionDescriptor* Function = &Functions[FunctionSignature];
+
+	if (Function->isExternal)
+	{
+		emitFarCall(RELOCATION_TARGET_FUNCTION, FunctionSignature);
+		return takeStatus();
+	}
+
+	//Not defined yet: re-emitted in place once it is.
+	if (!Function->doesExist)
+	{
+		uint32_t Start = _wendigoAssemblerTextBufferLength;
+		emitBranchEncoding(T32_BL_SUFFIX, -THUMB_PC_OFFSET);
+
+		if (assemblerAddRelocation(Start, 0, RELOCATION_CALL, RELOCATION_TARGET_FUNCTION, FunctionSignature)) _Thumb2Failed = 1;
+		return takeStatus();
+	}
+
+	int32_t Offset = (int32_t)(Function->Location - (_wendigoAssemblerTextBufferLength + THUMB_PC_OFFSET));
+
+	emitBranchEncoding(T32_BL_SUFFIX, Offset);
+	return takeStatus();
+}
+
+//push {r7, lr}; mov r7, sp
+uint8_t Thumb2JITPrologue(void)
+{
+	emit16(T16_PUSH_FRAME);
+	emitMoveRegister(THUMB_FRAMEPOINTER, R13);
+	return takeStatus();
+}
+
+//pop {r7, pc}
+uint8_t Thumb2JITReturn(void)
+{
+	emit16(T16_POP_FRAME);
+	return takeStatus();
+}
+
+//Registers are 32-bit, so RegisterSize is ignored.
+uint8_t Thumb2JITPush(uint8_t Register, uint8_t RegisterSize)
+{
+	uint8_t Source = registerListToConstant(Register);
 
 	if (Source < R8)
 	{
 		emit16(T16_PUSH | (1 << Source));
-		return;
-	}
-
-	if (Source == ARM_LINKREGISTER)
-	{
-		emit16(T16_PUSH | T16_PUSH_POP_EXTRA);
-		return;
+		return takeStatus();
 	}
 
 	if (Source == R13 || Source == R15)
 	{
 		THUMB2_ERROR("SP and PC cannot be pushed in Thumb state!");
-		return;
+		return takeStatus();
 	}
 
 	emit32(T32_STR_PUSH, (uint16_t)((Source << 12) | T32_PUSH_SUFFIX));
-	return;
+	return takeStatus();
 }
 
-void Thumb2JITPop(uint8_t Register, uint8_t RegisterSize)
+uint8_t Thumb2JITPop(uint8_t Register, uint8_t RegisterSize)
 {
-	//Counterpart of Thumb2JITPush(REGISTER_STACKPOINTER).
-	uint8_t Destination = (Register == REGISTER_STACKPOINTER) ? ARM_LINKREGISTER : registerListToConstant(Register);
+	uint8_t Destination = registerListToConstant(Register);
 
 	if (Destination < R8)
 	{
 		emit16(T16_POP | (1 << Destination));
-		return;
-	}
-
-	if (Destination == R15)
-	{
-		emit16(T16_POP | T16_PUSH_POP_EXTRA);
-		return;
+		return takeStatus();
 	}
 
 	if (Destination == R13)
 	{
 		THUMB2_ERROR("SP cannot be popped in Thumb state!");
-		return;
+		return takeStatus();
 	}
 
 	emit32(T32_LDR_POP, (uint16_t)((Destination << 12) | T32_POP_SUFFIX));
-	return;
+	return takeStatus();
 }
 
 //Conditionals.
 //Sets flags from LHS - RHS.
-void Thumb2JITCMP(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+uint8_t Thumb2JITCMP(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 {
 	if (LHS->Type != ASSEMBLER_TYPE_REGISTER)
 	{
 		THUMB2_ERROR("CMP needs a register on the left-hand side!");
-		return;
+		return takeStatus();
 	}
 
 	uint8_t First = registerListToConstant(LHS->Union.Register);
@@ -708,58 +835,367 @@ void Thumb2JITCMP(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
 
 		if (First < R8 && Second < R8) emit16(T16_CMP_LOW | (Second << 3) | First);
 		else emit16(T16_CMP_HIGH | ((First >> 3) << 7) | (Second << 3) | (First & 0b111));
-		return;
+		return takeStatus();
 	}
 
 	if (RHS->Type == ASSEMBLER_TYPE_IMMEDIATE)
 	{
-		int32_t Encoded = encodeModifiedImmediate((uint32_t)RHS->Union.Value);
+		int32_t Encoded = encodeModifiedImmediate(RHS->Union.Value);
 
 		if (Encoded >= 0)
 		{
 			emitWithImmediate12(T32_CMP_IMMEDIATE | First, 0x0F00, (uint16_t)Encoded);
-			return;
+			return takeStatus();
 		}
 
-		emitMoveImmediate(THUMB_SCRATCH, (uint32_t)RHS->Union.Value);
+		emitMoveImmediate(THUMB_SCRATCH, RHS->Union.Value);
 		emit16(T16_CMP_HIGH | ((First >> 3) << 7) | (THUMB_SCRATCH << 3) | (First & 0b111));
-		return;
+		return takeStatus();
 	}
 
 	THUMB2_ERROR("No suitable operand types for Thumb2JITCMP!");
-	return;
+	return takeStatus();
 }
 
-//IT<cond> + B.W to Location. Always 6 bytes, the size of the hole Arith reserves.
-static void emitConditionalBranch(uint8_t Condition, uint32_t Location)
+static uint8_t conditionCode(uint8_t Condition)
 {
+	switch (Condition)
+	{
+		case CONDITION_EQUAL:		return THUMB_CONDITION_EQ;
+		case CONDITION_NOTEQUAL:	return THUMB_CONDITION_NE;
+		case CONDITION_LESS:		return THUMB_CONDITION_LT;
+		case CONDITION_GREATEREQ:	return THUMB_CONDITION_GE;
+		case CONDITION_GREATER:		return THUMB_CONDITION_GT;
+		case CONDITION_LESSEQ:		return THUMB_CONDITION_LE;
+		case CONDITION_LOWER:		return THUMB_CONDITION_LO;
+		case CONDITION_HIGHERSAME:	return THUMB_CONDITION_HS;
+		case CONDITION_HIGHER:		return THUMB_CONDITION_HI;
+		case CONDITION_LOWERSAME:	return THUMB_CONDITION_LS;
+	}
+
+	return 0xFF;
+}
+
+//B.W (4 bytes), or IT<cond> + B.W (6 bytes), to Location.
+uint8_t Thumb2JITBranch(uint8_t Condition, uint32_t Location)
+{
+	if (Condition == CONDITION_ALWAYS)
+	{
+		int32_t Offset = (int32_t)(Location - (_wendigoAssemblerTextBufferLength + THUMB_PC_OFFSET));
+		emitBranchEncoding(T32_B_SUFFIX, Offset);
+		return takeStatus();
+	}
+
+	uint8_t Code = conditionCode(Condition);
+	if (Code == 0xFF)
+	{
+		THUMB2_ERROR("Unknown branch condition!");
+		return takeStatus();
+	}
+
 	int32_t Offset = (int32_t)(Location - (_wendigoAssemblerTextBufferLength + THUMB_IT_BRANCH_PC_OFFSET));
 
-	emit16(T16_IT | (Condition << 4) | THUMB_MASK_SINGLE);
-	emitBranch(T32_B_SUFFIX, Offset);
-	return;
+	emit16(T16_IT | (Code << 4) | THUMB_MASK_SINGLE);
+	emitBranchEncoding(T32_B_SUFFIX, Offset);
+	return takeStatus();
 }
 
-void Thumb2JITJEQ(uint32_t Location)
+uint8_t Thumb2JITNop(uint32_t Bytes)
 {
-	emitConditionalBranch(THUMB_CONDITION_EQ, Location);
-	return;
+	for (uint32_t x = 0; x < Bytes; x += THUMB16BIT) emit16(T16_NOP);
+	return takeStatus();
 }
 
-void Thumb2JITJNE(uint32_t Location)
+//JIT: fills in a relocation now that the final addresses are known.
+uint8_t Thumb2JITPatchRelocation(RelocationDescriptor* Relocation, uint64_t Target, uint64_t Place)
 {
-	emitConditionalBranch(THUMB_CONDITION_NE, Location);
-	return;
+	uint32_t Temp = _wendigoAssemblerTextBufferLength;
+	_wendigoAssemblerTextBufferLength = Relocation->Location;
+
+	//MOVW/MOVT: the destination register is bits 11:8 of the second halfword.
+	uint8_t* Instruction = (uint8_t*)_wendigoAssemblerTextBuffer + Relocation->Location;
+	uint8_t Destination = ((_wendigoMainGlobalEndianFlag == FLAG_BIG_ENDIAN) ? Instruction[2] : Instruction[3]) & 0xF;
+
+	uint8_t Result = 0;
+
+	switch (Relocation->Kind)
+	{
+		//Thumb targets: bit 0 is the Thumb bit, not part of the offset.
+		case RELOCATION_CALL:
+		{
+			int64_t Offset = (int64_t)((Target & ~1ull) - (Place + THUMB_PC_OFFSET));
+			if (Offset < -(1 << 24) || Offset >= (1 << 24)) Result = 1;
+			else emitBranchEncoding(T32_BL_SUFFIX, (int32_t)Offset);
+			break;
+		}
+
+		case RELOCATION_ADDRESS_LOW16:
+			emitMoveWide(T32_MOVW, Destination, (uint16_t)(Target & 0xFFFF));
+			break;
+
+		case RELOCATION_ADDRESS_HIGH16:
+			emitMoveWide(T32_MOVT, Destination, (uint16_t)((Target >> 16) & 0xFFFF));
+			break;
+
+		default:
+			Result = 1;
+			break;
+	}
+
+	_wendigoAssemblerTextBufferLength = Temp;
+	return Result | takeStatus();
 }
 
-void Thumb2JITJLT(uint32_t Location)
+/*
+	Floating point: VFP with the hard-float calling convention (see VFP.h).
+*/
+static void emitVFP(uint32_t Word)
 {
-	emitConditionalBranch(THUMB_CONDITION_LT, Location);
-	return;
+	emit32((uint16_t)(Word >> 16), (uint16_t)Word);
 }
 
-void Thumb2JITJGT(uint32_t Location)
+//VLDR/VSTR, with large or unaligned offsets through the scratch register.
+static void emitVFPMemory(uint32_t Opcode, uint8_t isDouble, uint8_t Register, uint8_t Base, uint32_t Offset)
 {
-	emitConditionalBranch(THUMB_CONDITION_GT, Location);
-	return;
+	if (Offset > 1020 || (Offset & 3))
+	{
+		emitAddSubImmediate(0, THUMB_SCRATCH, Base, Offset);
+		Base = THUMB_SCRATCH;
+		Offset = 0;
+	}
+
+	emitVFP(vfpMemory(Opcode, isDouble, Register, Base, Offset));
+}
+
+static uint8_t floatRegister(uint8_t Register)
+{
+	uint8_t Number = vfpRegister(Register);
+	if (Number == 0xFF) THUMB2_ERROR("Float register has no VFP mapping!");
+	return (Number == 0xFF) ? 0 : Number;
+}
+
+uint8_t Thumb2JITFloatMove(AssemblerDescriptor* LHS, AssemblerDescriptor* RHS)
+{
+	uint8_t isDouble = (LHS->RegisterSize == 3 || RHS->RegisterSize == 3);
+
+	if (LHS->Type == ASSEMBLER_TYPE_REGISTER)
+	{
+		uint8_t Destination = floatRegister(LHS->Union.Register);
+
+		switch (RHS->Type)
+		{
+			case ASSEMBLER_TYPE_REGISTER:
+			{
+				uint8_t Source = floatRegister(RHS->Union.Register);
+				if (Source != Destination) emitVFP(VFP_VMOV_REGISTER | vfpSize(isDouble) | vfpD(Destination, isDouble) | vfpM(Source, isDouble));
+				return takeStatus();
+			}
+
+			case ASSEMBLER_TYPE_VARIABLE:
+				emitVFPMemory(VFP_VLDR, isDouble, Destination, 13, RHS->Union.Value);
+				return takeStatus();
+
+			case ASSEMBLER_TYPE_ARGUMENT:
+				emitVFPMemory(VFP_VLDR, isDouble, Destination, THUMB_FRAMEPOINTER, RHS->Union.Value);
+				return takeStatus();
+		}
+	}
+	else if (LHS->Type == ASSEMBLER_TYPE_VARIABLE && RHS->Type == ASSEMBLER_TYPE_REGISTER)
+	{
+		emitVFPMemory(VFP_VSTR, isDouble, floatRegister(RHS->Union.Register), 13, LHS->Union.Value);
+		return takeStatus();
+	}
+
+	THUMB2_ERROR("No suitable operand types for FloatMove!");
+	return takeStatus();
+}
+
+//MOVW/MOVT scratch, #(.rodata + Offset); VLDR Register, [scratch]
+uint8_t Thumb2JITFloatLoadConstant(uint8_t Register, uint32_t RodataOffset, uint8_t Size)
+{
+	if (RodataOffset > 0x7FFF)
+	{
+		THUMB2_ERROR("Data offset too large for an in-place addend!");
+		return takeStatus();
+	}
+
+	uint32_t Start = _wendigoAssemblerTextBufferLength;
+	emitMoveWide(T32_MOVW, THUMB_SCRATCH, (uint16_t)RodataOffset);
+	emitMoveWide(T32_MOVT, THUMB_SCRATCH, (uint16_t)RodataOffset);
+
+	if (assemblerAddRelocation(Start, 0, RELOCATION_ADDRESS_LOW16, RELOCATION_TARGET_RODATA, RodataOffset)) _Thumb2Failed = 1;
+	if (assemblerAddRelocation(Start + THUMB32BIT, 0, RELOCATION_ADDRESS_HIGH16, RELOCATION_TARGET_RODATA, RodataOffset)) _Thumb2Failed = 1;
+
+	emitVFPMemory(VFP_VLDR, Size == 3, floatRegister(Register), THUMB_SCRATCH, 0);
+	return takeStatus();
+}
+
+uint8_t Thumb2JITFloatLoadIndirect(uint8_t Register, uint8_t Address, uint8_t Size)
+{
+	emitVFPMemory(VFP_VLDR, Size == 3, floatRegister(Register), registerListToConstant(Address), 0);
+	return takeStatus();
+}
+
+uint8_t Thumb2JITFloatStoreIndirect(uint8_t Register, uint8_t Address, uint8_t Size)
+{
+	emitVFPMemory(VFP_VSTR, Size == 3, floatRegister(Register), registerListToConstant(Address), 0);
+	return takeStatus();
+}
+
+uint8_t Thumb2JITFloatArithmetic(uint8_t Operation, uint8_t Size)
+{
+	uint8_t isDouble = (Size == 3);
+
+	switch (Operation)
+	{
+		case FLOAT_ADD:			emitVFP(vfpArithmetic(VFP_VADD, isDouble, 0, 0, 2)); break;
+		case FLOAT_SUBTRACT:	emitVFP(vfpArithmetic(VFP_VSUB, isDouble, 0, 0, 2)); break;
+		case FLOAT_MULTIPLY:	emitVFP(vfpArithmetic(VFP_VMUL, isDouble, 0, 0, 2)); break;
+		case FLOAT_DIVIDE:		emitVFP(vfpArithmetic(VFP_VDIV, isDouble, 0, 0, 2)); break;
+		case FLOAT_NEGATE:		emitVFP(VFP_VNEG | vfpSize(isDouble) | vfpD(0, isDouble) | vfpM(0, isDouble)); break;
+
+		default:
+			THUMB2_ERROR("Unknown float operation!");
+			break;
+	}
+
+	return takeStatus();
+}
+
+//VCMP; VMRS; r0 = 0; r0 = 1 if the condition holds.
+uint8_t Thumb2JITFloatCompare(uint8_t Condition, uint8_t Size)
+{
+	uint8_t isDouble = (Size == 3);
+	uint8_t Code = vfpCondition(Condition);
+
+	if (Code == 0xFF)
+	{
+		THUMB2_ERROR("Unknown float condition!");
+		return takeStatus();
+	}
+
+	emitVFP(VFP_VCMP | vfpSize(isDouble) | vfpD(0, isDouble) | vfpM(2, isDouble));
+	emitVFP(VFP_VMRS);
+	//MOV.W r0, #0 (keeps the flags); IT <cond>; MOV r0, #1
+	emit32(0xF04F, 0x0000);
+	emit16(T16_IT | (Code << 4) | THUMB_MASK_SINGLE);
+	emit16(T16_MOV_IMMEDIATE | 1);
+	return takeStatus();
+}
+
+uint8_t Thumb2JITFloatConvert(uint8_t Conversion, uint8_t FloatSize, uint8_t IntegerSize, uint8_t isSigned)
+{
+	uint8_t isDouble = (FloatSize == 3);
+
+	switch (Conversion)
+	{
+		//Integers are 32-bit: VMOV s0, r0; VCVT
+		case FLOAT_FROM_INTEGER:
+			emitVFP(VFP_VMOV_TO_SINGLE | vfpN(0, 0));
+			emitVFP(VFP_VCVT_FROM_INT | (isSigned ? (1u << 7) : 0) | vfpSize(isDouble) | vfpD(0, isDouble) | vfpM(0, 0));
+			break;
+
+		//VCVT (round toward zero) into s0; VMOV r0, s0
+		case FLOAT_TO_INTEGER:
+			emitVFP((isSigned ? VFP_VCVT_TO_SINT : VFP_VCVT_TO_UINT) | vfpSize(isDouble) | vfpD(0, 0) | vfpM(0, isDouble));
+			emitVFP(VFP_VMOV_TO_CORE | vfpN(0, 0));
+			break;
+
+		case FLOAT_TO_FLOAT:
+			if (FloatSize != IntegerSize) emitVFP(VFP_VCVT_PRECISION | vfpSize(isDouble) | vfpD(0, !isDouble) | vfpM(0, isDouble));
+			break;
+
+		default:
+			THUMB2_ERROR("Unknown float conversion!");
+			break;
+	}
+
+	return takeStatus();
+}
+
+//VMOV s0, r0 / VMOV d0, r0, r1
+uint8_t Thumb2JITFloatFromCore(uint8_t Size)
+{
+	emitVFP((Size == 3) ? VFP_VMOV_D0_R0_R1 : (VFP_VMOV_TO_SINGLE | vfpN(0, 0)));
+	return takeStatus();
+}
+
+//Hard-float: values return in s0/d0, which is FPU_PRIMARY.
+uint8_t Thumb2JITFloatPassThrough(uint8_t Size)
+{
+	return takeStatus();
+}
+
+uint8_t Thumb2Initialise(void)
+{
+	assemblerMove = Thumb2JITMove;
+
+	assemblerAdd = Thumb2JITAdd;
+	assemblerSub = Thumb2JITSub;
+	assemblerMul = Thumb2JITMul;
+	assemblerDiv = Thumb2JITDiv;
+	assemblerMod = Thumb2JITMod;
+
+	assemblerOR = Thumb2JITOR;
+	assemblerXOR = Thumb2JITXOR;
+	assemblerAND = Thumb2JITAND;
+	assemblerNOT = Thumb2JITNOT;
+
+	assemblerSHL = Thumb2JITSHL;
+	assemblerSHR = Thumb2JITSHR;
+
+	assemblerReference = Thumb2JITReference;
+	assemblerLoadAddress = Thumb2JITLoadAddress;
+	assemblerLoadIndirect = Thumb2JITLoadIndirect;
+	assemblerStoreIndirect = Thumb2JITStoreIndirect;
+
+	assemblerPush = Thumb2JITPush;
+	assemblerPop = Thumb2JITPop;
+	assemblerPrologue = Thumb2JITPrologue;
+	assemblerReturn = Thumb2JITReturn;
+	assemblerCall = Thumb2JITCall;
+	assemblerCallHelper = Thumb2JITCallHelper;
+
+	assemblerCMP = Thumb2JITCMP;
+	assemblerBranch = Thumb2JITBranch;
+	assemblerNop = Thumb2JITNop;
+	assemblerPatchRelocation = Thumb2JITPatchRelocation;
+
+	assemblerFloatMove = Thumb2JITFloatMove;
+	assemblerFloatLoadConstant = Thumb2JITFloatLoadConstant;
+	assemblerFloatLoadIndirect = Thumb2JITFloatLoadIndirect;
+	assemblerFloatStoreIndirect = Thumb2JITFloatStoreIndirect;
+	assemblerFloatArithmetic = Thumb2JITFloatArithmetic;
+	assemblerFloatCompare = Thumb2JITFloatCompare;
+	assemblerFloatConvert = Thumb2JITFloatConvert;
+	assemblerFloatCallResult = Thumb2JITFloatPassThrough;
+	assemblerFloatReturnValue = Thumb2JITFloatPassThrough;
+	assemblerFloatFromCore = Thumb2JITFloatFromCore;
+
+	AssemblerABI ABI = { 0 };
+	ABI.PointerSize = 4;
+	ABI.MaximumRegisterSize = 2;
+	ABI.ArgumentRegisterCount = 4;
+	ABI.StackSlotSize = 4;
+	ABI.StackAlignment = 8;
+
+	//Hard-float AAPCS: s0-s15 (singles back-fill around doubles); variadic floats use
+	//the base ABI (core registers, doubles in even pairs, 8-aligned on the stack).
+	ABI.FloatArgumentRegisterCount = 16;
+	ABI.VFPBackFilling = 1;
+	ABI.VariadicFloatsInCore = 1;
+	ABI.DoublesInEvenPairs = 1;
+	ABI.DoubleStackAlignment = 8;
+
+	//push {r7, lr}; arguments start above them.
+	ABI.EntryStackBytes = 8;
+	ABI.IncomingArgumentOffset = 8;
+
+	ABI.StackHoleSize = 4;
+	ABI.BranchHoleSize = 6;
+	ABI.JumpHoleSize = 4;
+	ABI.MaximumFrameSize = THUMB_MAX_IMMEDIATE12;
+
+	assemblerABI = ABI;
+	return 0;
 }

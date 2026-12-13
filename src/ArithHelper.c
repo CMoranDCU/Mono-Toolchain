@@ -1,97 +1,83 @@
 #include "Arith.h"
 #include "JIT.h"
 
-//How much to change stack based on different types.
-enum _StackChangeArchs
-{
-    STACK_AARCH32_CONDITIONLESS = 0x04,
-    STACK_AARCH32_CONDITIONAL = 0x04,
-
-    STACK_AARCH64_CONDITIONLESS = 0x08,
-    STACK_AARCH64_CONDITIONAL = 0x08,
-
-    STACK_THUMB2_CONDITIONLESS = 0x04,
-    STACK_THUMB2_CONDITIONAL = 0x06,
-
-    //sub rsp, imm32 (REX.W 81 /5 id) and jcc rel32 (0F 8x cd).
-    STACK_X64_CONDITIONLESS = 0x07,
-    STACK_X64_CONDITIONAL = 0x06,
-} StackChangeArchs;
-
-enum _ArchVariableMaxSize
-{
-    ARCH_X64_MAXSIZE = 0x04,
-    ARCH_X86_MAXSIZE = 0x08,
-
-    ARCH_AARCH64_MAXSIZE = 0x08,
-    ARCH_AARCH32_MAXSIZE = 0x04,
-
-    ARCH_THUMB2_MAXSIZE = 0x04,
-    ARCH_THUMB_MAXSIZE = 0x02,
-} ArchVariableMaxSize;
-
-static int8_t ArchVariableMaxSizes[] =
-{
-    //x64, x86
-    ARCH_X64_MAXSIZE, ARCH_X86_MAXSIZE,
-
-    //AARCH64/32
-    ARCH_AARCH64_MAXSIZE, ARCH_AARCH32_MAXSIZE,
-
-    //THUMB2/1
-    ARCH_THUMB2_MAXSIZE, ARCH_THUMB_MAXSIZE
-};
-
 extern uint8_t _wendigoMainGlobalInputArch;
 extern uint8_t _wendigoMainGlobalJITFlag;
 
 //Function Data.
 uint16_t _wendigoArithFunctionSignature = 0;
-uint8_t _wendigoArithFunctionType = 0;
-
-uint8_t _wendigoArithBlockNumber = 0;
-uint8_t _wendigoArithJumpNumber = 0;
-
-uint32_t _wendigoArithPrecedenceCount = 1;
+uint32_t _wendigoArithFunctionCount = 0;
 
 //Variables.
 VariableDescriptor* Variables = 0;
-uint16_t MaxVariableCount = 0;
-uint16_t VariableCount = 0;
 uint32_t _wendigoArithGlobalHighestStackOffset = 0;
+
+//Next free byte in the current function's frame.
+uint32_t _wendigoArithStackTop = 0;
+
+//How many entries each caller-provided buffer holds. (Indexed by signature)
+uint32_t MaxVariableSlots = 0;
+uint32_t MaxFunctionSlots = 0;
+uint32_t MaxStructSlots = 0;
+uint32_t MaxBlockSlots = 0;
+
+//Read-only strings: .rodata offset of each DECLARESTRING, by signature.
+uint32_t _wendigoStringOffsets[WENDIGO_MAX_STRINGS] = { 0 };
+uint8_t _wendigoStringDefined[WENDIGO_MAX_STRINGS] = { 0 };
+
+//Globals, by signature.
+GlobalDescriptor _wendigoGlobals[WENDIGO_MAX_GLOBALS];
 
 //Functions.
 FunctionDescriptor* Functions = 0;
-uint32_t _wendigoArithFunctionCount = 0;
 
 //Structs.
 StructDescriptor* Structs = 0;
-uint16_t StructCount = 0;
-
-//Conditionals.
-uint32_t ConditionalCount = 0;
-
-//Calls to functions not yet defined, patched in resolveCallFixups().
-#define MAX_CALL_FIXUPS 256
-static uint32_t CallFixupLocations[MAX_CALL_FIXUPS];
-static uint32_t CallFixupSignatures[MAX_CALL_FIXUPS];
-static uint32_t CallFixupCount = 0;
 
 //Blocks.
-static uint16_t BlockVariableListCount = 0;
-static BlockDescriptor* BlockVariableList = { 0 };
+static uint32_t BlockVariableListCount = 0;
+static BlockDescriptor* BlockVariableList = 0;
+static uint32_t _wendigoBlockIdentity = 0;
+
+//Pending jumps of the current function.
+typedef struct _PendingJump
+{
+    uint32_t Location;
+    uint32_t Owner;
+    uint8_t Condition;
+    uint8_t Kind;
+    uint8_t isResolved;
+} PendingJump;
+
+#define WENDIGO_MAX_PENDING_JUMPS 4096
+static PendingJump _wendigoPendingJumps[WENDIGO_MAX_PENDING_JUMPS];
+static uint32_t _wendigoPendingJumpCount = 0;
 
 //Buffer to store .text.
-char* _wendigoAssemblerTextBuffer = 0;
+int8_t* _wendigoAssemblerTextBuffer = 0;
 uint32_t _wendigoAssemblerTextBufferLength = 0;
+uint32_t _wendigoAssemblerTextBufferMaxLength = 0;
 
 //Buffer to store variables .bss
-char* _wendigoAssemblerBSSBuffer = 0;
+int8_t* _wendigoAssemblerBSSBuffer = 0;
 uint32_t _wendigoAssemblerBSSBufferLength = 0;
+uint32_t _wendigoAssemblerBSSBufferMaxLength = 0;
+
+//Buffer to store initialised globals .data
+int8_t* _wendigoAssemblerDATABuffer = 0;
+uint32_t _wendigoAssemblerDATABufferLength = 0;
+uint32_t _wendigoAssemblerDATABufferMaxLength = 0;
 
 //Buffer to store strings/read only .RODATA
-char* _wendigoAssemblerRODATABuffer = 0;
+int8_t* _wendigoAssemblerRODATABuffer = 0;
 uint32_t _wendigoAssemblerRODATABufferLength = 0;
+uint32_t _wendigoAssemblerRODATABufferMaxLength = 0;
+
+static void zeroMemory(void* Destination, uint32_t Size)
+{
+    uint8_t* Bytes = (uint8_t*)Destination;
+    for (uint32_t x = 0; x < Size; x++) Bytes[x] = 0;
+}
 
 uint8_t isOperator(int8_t Character)
 {
@@ -108,103 +94,210 @@ uint8_t isOperator(int8_t Character)
         case '^': return ORDER_XOR;
         case '|': return ORDER_OR;
         case '~': return ORDER_NOT;
+        case '&': return ORDER_AND;
 
-        //Conditionals.
-        case '>': return ORDER_GREATERTHAN;
-        case '<': return ORDER_LESSTHAN;
-        case '=': return ORDER_EQUALTO;
-
-        case '&': return ORDER_REFERENCE;
-
-        //Precedence.
-        case '(': return 0;
-        case ')': return 0;
+        case '[': return ORDER_SHIFTLEFT;
+        case ']': return ORDER_SHIFTRIGHT;
     }
 
     return 0;
 }
 
-uint8_t getVariableSize(uint32_t Type)
+uint8_t isStructType(uint32_t Type)
 {
-    if (Type & CALI_DATATYPE_POINTER) return ArchVariableMaxSizes[_wendigoMainGlobalInputArch];
+    return !(Type & (CALI_DATATYPE_ALLSIZE | CALI_DATATYPE_POINTER));
+}
+
+uint32_t getVariableSize(uint32_t Type)
+{
+    if (Type & CALI_DATATYPE_POINTER) return assemblerABI.PointerSize;
+
+    if (isStructType(Type))
+    {
+        uint16_t Structure = CALI_GETSTRUCTURE(Type);
+        if (Structure >= MaxStructSlots || !Structs[Structure].isDeclared) return 0;
+        return Structs[Structure].ByteSize;
+    }
+
     return Type & CALI_DATATYPE_ALLSIZE;
+}
+
+uint8_t getTypeAlignment(uint32_t Type)
+{
+    if (isStructType(Type))
+    {
+        uint16_t Structure = CALI_GETSTRUCTURE(Type);
+        if (Structure >= MaxStructSlots || !Structs[Structure].isDeclared) return 1;
+        return Structs[Structure].Alignment;
+    }
+
+    uint32_t Size = getVariableSize(Type);
+    return (uint8_t)(Size ? Size : 1);
+}
+
+static uint32_t readWord(char* Bytes)
+{
+    uint8_t* Data = (uint8_t*)Bytes;
+    return (uint32_t)Data[0] | ((uint32_t)Data[1] << 8) | ((uint32_t)Data[2] << 16) | ((uint32_t)Data[3] << 24);
+}
+
+//Float literals in .rodata, shared between uses of the same value.
+#define WENDIGO_MAX_FLOAT_LITERALS 256
+static struct
+{
+    uint64_t Bits;
+    uint32_t Offset;
+    uint8_t Size;
+} _wendigoFloatLiterals[WENDIGO_MAX_FLOAT_LITERALS];
+static uint32_t _wendigoFloatLiteralCount = 0;
+
+extern uint8_t _wendigoMainGlobalEndianFlag;
+
+//Places a 4- or 8-byte IEEE-754 value in .rodata (aligned, in the target's byte order).
+uint8_t addFloatLiteral(uint64_t Bits, uint8_t Size, uint32_t* Offset)
+{
+    for (uint32_t x = 0; x < _wendigoFloatLiteralCount; x++)
+        if (_wendigoFloatLiterals[x].Bits == Bits && _wendigoFloatLiterals[x].Size == Size)
+        {
+            *Offset = _wendigoFloatLiterals[x].Offset;
+            return 0;
+        }
+
+    uint32_t Position = (_wendigoAssemblerRODATABufferLength + Size - 1) & ~(uint32_t)(Size - 1);
+    if (_wendigoFloatLiteralCount >= WENDIGO_MAX_FLOAT_LITERALS || Position + Size > _wendigoAssemblerRODATABufferMaxLength) return 1;
+
+    for (uint32_t x = _wendigoAssemblerRODATABufferLength; x < Position; x++) _wendigoAssemblerRODATABuffer[x] = 0;
+
+    for (uint8_t x = 0; x < Size; x++)
+    {
+        uint8_t Shift = (_wendigoMainGlobalEndianFlag == FLAG_BIG_ENDIAN) ? 8 * (Size - 1 - x) : 8 * x;
+        _wendigoAssemblerRODATABuffer[Position + x] = (int8_t)(Bits >> Shift);
+    }
+
+    _wendigoAssemblerRODATABufferLength = Position + Size;
+
+    _wendigoFloatLiterals[_wendigoFloatLiteralCount].Bits = Bits;
+    _wendigoFloatLiterals[_wendigoFloatLiteralCount].Size = Size;
+    _wendigoFloatLiterals[_wendigoFloatLiteralCount++].Offset = Position;
+
+    *Offset = Position;
+    return 0;
 }
 
 uint8_t getTokens(TokenDescriptor* Tokens, StatementDescriptor* Statement)
 {
     for (uint16_t x = 0; x < Statement->ArithmeticLength && Statement->Arithmetic[x] != ','; x++)
     {
-        switch (Statement->Arithmetic[x])
+        if (Tokens->TokenCount >= WENDIGO_MAX_TOKENS) return 1;
+
+        //Every prefixed token carries a 4-byte value (8 for a double literal).
+        char Prefix = Statement->Arithmetic[x];
+        if ((Prefix == '#' || Prefix == '$' || Prefix == '"' || Prefix == '`' || Prefix == '@' || Prefix == ':') && x + 4 >= Statement->ArithmeticLength) return 1;
+        if (Prefix == '.' && x + 8 >= Statement->ArithmeticLength) return 1;
+
+        switch (Prefix)
         {
+            //Float / double literals: placed in .rodata, the token holds their offset.
+            case ':':
+            case '.':
+            {
+                uint8_t Size = (Prefix == ':') ? 4 : 8;
+                uint64_t Bits = readWord(Statement->Arithmetic + x + 1);
+                if (Size == 8) Bits |= (uint64_t)readWord(Statement->Arithmetic + x + 5) << 32;
+
+                uint32_t Offset = 0;
+                if (addFloatLiteral(Bits, Size, &Offset)) return 1;
+
+                Tokens->Type[Tokens->TokenCount] = (Size == 4) ? TOKEN_TYPE_FLOAT32 : TOKEN_TYPE_FLOAT64;
+                Tokens->Tokens[Tokens->TokenCount++] = Offset;
+                x += Size;
+                continue;
+            }
+
             //Constants.
             case '#':
-            {
-                uint32_t* ValuePtr = (uint32_t*)(Statement->Arithmetic + x + 1);
                 Tokens->Type[Tokens->TokenCount] = TOKEN_TYPE_CONSTANT;
-                Tokens->Tokens[Tokens->TokenCount++] = *ValuePtr;
+                Tokens->Tokens[Tokens->TokenCount++] = readWord(Statement->Arithmetic + x + 1);
                 x += 4;
                 continue;
-            }
 
-            //Variables.
+            //Variables. (Member index in the upper 16 bits for structs)
             case '$':
             {
-                uint32_t* ValuePtr = (uint32_t*)(Statement->Arithmetic + x + 1);
+                uint32_t Value = readWord(Statement->Arithmetic + x + 1);
+                if (CALI_GETSIGNATURE(Value) >= MaxVariableSlots) return 1;
+
                 Tokens->Type[Tokens->TokenCount] = TOKEN_TYPE_VARIABLE;
-                Tokens->Tokens[Tokens->TokenCount++] = *ValuePtr;
+                Tokens->Tokens[Tokens->TokenCount++] = Value;
                 x += 4;
                 continue;
             }
 
-            //High-level datastructures.
+            //Globals.
+            case '`':
+            {
+                uint32_t Value = readWord(Statement->Arithmetic + x + 1);
+                if (CALI_GETSIGNATURE(Value) >= WENDIGO_MAX_GLOBALS || !_wendigoGlobals[CALI_GETSIGNATURE(Value)].isDefined) return 1;
+
+                Tokens->Type[Tokens->TokenCount] = TOKEN_TYPE_GLOBAL;
+                Tokens->Tokens[Tokens->TokenCount++] = Value;
+                x += 4;
+                continue;
+            }
+
+            //Address of a read-only string.
+            case '"':
+            {
+                uint32_t Value = readWord(Statement->Arithmetic + x + 1);
+                if (Value >= WENDIGO_MAX_STRINGS || !_wendigoStringDefined[Value]) return 1;
+
+                Tokens->Type[Tokens->TokenCount] = TOKEN_TYPE_STRING;
+                Tokens->Tokens[Tokens->TokenCount++] = Value;
+                x += 4;
+                continue;
+            }
+
+            //'_' 's'|'u' signature: size in bytes of a struct or union, as a constant.
             case '_':
             {
-                //First byte determines which data structure it is.
-                switch(Statement->Arithmetic[++x])
-                {
-                    //Struct.
-                    case 's':
-                        Tokens->Type[Tokens->TokenCount] = TOKEN_TYPE_STRUCT;
-                        break;
+                if (x + 5 >= Statement->ArithmeticLength) return 1;
 
-                    //Union.
-                    case 'u':
-                        Tokens->Type[Tokens->TokenCount] = TOKEN_TYPE_UNION;
-                        break;
-                }
+                char Kind = Statement->Arithmetic[x + 1];
+                uint32_t Value = readWord(Statement->Arithmetic + x + 2);
+                if ((Kind != 's' && Kind != 'u') || Value >= MaxStructSlots || !Structs[Value].isDeclared) return 1;
+                if ((Kind == 'u') != (Structs[Value].isUnion != 0)) return 1;
 
-                uint32_t* ValuePtr = (uint32_t*)(Statement->Arithmetic + x + 1);
-                Tokens->Tokens[Tokens->TokenCount++] = *ValuePtr;
-                x += 4;
+                Tokens->Type[Tokens->TokenCount] = TOKEN_TYPE_CONSTANT;
+                Tokens->Tokens[Tokens->TokenCount++] = Structs[Value].ByteSize;
+                x += 5;
                 continue;
             }
 
             //Functions.
             case '@':
             {
-                uint32_t* ValuePtr = (uint32_t*)(Statement->Arithmetic + x + 1);
+                uint32_t Signature = readWord(Statement->Arithmetic + x + 1);
+                if (Signature >= MaxFunctionSlots) return 1;
+
                 Tokens->Type[Tokens->TokenCount] = TOKEN_TYPE_FUNCTION;
-                Tokens->Tokens[Tokens->TokenCount] = *ValuePtr;
-                
+                Tokens->Tokens[Tokens->TokenCount] = Signature;
+
                 //Getting Function Info.
-                uint8_t ParamCount = *((char*)Statement->Arithmetic + x + 5);
+                uint8_t ParamCount = (uint8_t)Statement->Arithmetic[x + 5];
+                if (ParamCount > 32) return 1;
                 Tokens->FunctionParamCounts[Tokens->TokenCount] = ParamCount;
 
                 x += 6;
+                Tokens->FunctionArguments[Tokens->TokenCount] = Statement->Arithmetic + x;
 
-                for(uint8_t y = 0; y < ParamCount; y++)
+                //Check the argument list fits; it is tokenised when the call is emitted.
+                for (uint8_t y = 0; y < ParamCount; y++)
                 {
-                    uint8_t StringSize = *((char*)Statement->Arithmetic + x);
+                    if (x >= Statement->ArithmeticLength) return 1;
+                    uint8_t StringSize = (uint8_t)Statement->Arithmetic[x];
+                    if (x + 1 + StringSize > Statement->ArithmeticLength) return 1;
 
-                    StatementDescriptor TempDescriptor = { 0 };
-                    TempDescriptor.Arithmetic = Statement->Arithmetic + x + 1;
-                    TempDescriptor.ArithmeticLength = StringSize;
-                    TempDescriptor.Type = Functions[Tokens->Tokens[Tokens->TokenCount]].ParamTypes[y];
-
-                    //Putting it into Token Descriptor.
-                    Tokens->Functions[Tokens->TokenCount][y] = TempDescriptor;
-
-                    x += 1 + TempDescriptor.ArithmeticLength;
+                    x += 1 + StringSize;
                 }
 
                 Tokens->TokenCount++;
@@ -213,10 +306,10 @@ uint8_t getTokens(TokenDescriptor* Tokens, StatementDescriptor* Statement)
             }
         }
 
-        if (isOperator(Statement->Arithmetic[x]))
+        if (isOperator(Prefix))
         {
             Tokens->Type[Tokens->TokenCount] = TOKEN_TYPE_OPERATOR;
-            Tokens->Tokens[Tokens->TokenCount++] = (*(Statement->Arithmetic + x));
+            Tokens->Tokens[Tokens->TokenCount++] = (uint8_t)Prefix;
             continue;
         }
 
@@ -233,281 +326,415 @@ void getPrecedence(PrecedenceDescriptor* Orders, TokenDescriptor* Tokens)
     for (uint32_t x = 0; x < Tokens->TokenCount; x++)
         if (Tokens->Type[x] == TOKEN_TYPE_OPERATOR)
         {
-            printf("Precedence: %d\n", Tokens->Tokens[x]);
-            char* Pointer = (char*)&Tokens->Tokens[x];
-
-            uint8_t Offset = isOperator(*Pointer);
-            Orders->OperatorLocations[Offset][Orders->OperatorCounts[Offset]++] = x;
+            uint8_t Offset = isOperator((int8_t)Tokens->Tokens[x]);
+            if (Offset < OPERATOR_COUNT && Orders->OperatorCounts[Offset] < WENDIGO_MAX_TOKENS / 2)
+                Orders->OperatorLocations[Offset][Orders->OperatorCounts[Offset]++] = x;
         }
 
     return;
 }
 
-//Have to fix this.
+//Binding strength of an operator for constant folding. 0 = binds more loosely than + - * /.
+static uint8_t foldPrecedence(uint32_t Operator)
+{
+    switch ((char)Operator)
+    {
+        case '~':
+        case '&': return 3;     //May be unary, binding to the operand after it.
+
+        case '*':
+        case '/':
+        case '%': return 2;
+
+        case '+':
+        case '-': return 1;
+    }
+
+    //Shifts, bitwise and comparison operators.
+    return 0;
+}
+
+//Folds "constant op constant" into one constant where that does not change the meaning
+//of the expression, then repeats until nothing more folds. Only exact results are folded
+//(no 32-bit wrap, no negative division operands), since operand width and signedness
+//are not known here.
 void optimiseArithmetic(TokenDescriptor* Tokens, PrecedenceDescriptor* Orders)
 {
-    if (Tokens->TokenCount == 1) return;
+    uint8_t Folded = 1;
 
-    for (uint8_t x = 0; x < OPERATOR_COUNT; x++)
-        for (uint8_t y = 0; y < Orders->OperatorCounts[x]; y++)
+    while (Folded && Tokens->TokenCount >= 3)
+    {
+        Folded = 0;
+
+        for (uint32_t Offset = 1; Offset + 1 < Tokens->TokenCount; Offset++)
         {
-            uint32_t Offset = Orders->OperatorLocations[x][y];
+            if (Tokens->Type[Offset] != TOKEN_TYPE_OPERATOR) continue;
+            if (Tokens->Type[Offset - 1] != TOKEN_TYPE_CONSTANT || Tokens->Type[Offset + 1] != TOKEN_TYPE_CONSTANT) continue;
 
-            if (!Offset) continue;
+            uint32_t Operator = Tokens->Tokens[Offset];
+            uint8_t Precedence = foldPrecedence(Operator);
+            if (Precedence != 1 && Precedence != 2) continue;
 
-            if (Tokens->Type[Offset - 1] == TOKEN_TYPE_CONSTANT && Tokens->Type[Offset + 1] == TOKEN_TYPE_CONSTANT)
+            //The constant on the left must not belong to a unary operator or a tighter one.
+            if (Offset >= 2 && Tokens->Type[Offset - 2] == TOKEN_TYPE_OPERATOR)
             {
-                uint32_t Value = 0;
+                uint32_t Left = Tokens->Tokens[Offset - 2];
+                uint8_t LeftPrecedence = foldPrecedence(Left);
 
-                //Performing Calculation.
-                switch (isOperator(*(char*)(Tokens->Tokens + Offset)))
-                {
-                    case ORDER_MULTIPLY:
-                        Value = Tokens->Tokens[Offset - 1] * Tokens->Tokens[Offset + 1];
-                        break;
+                //Unary operators sit at the start or after another operator.
+                uint8_t isUnaryLeft = (Offset == 2) || Tokens->Type[Offset - 3] == TOKEN_TYPE_OPERATOR;
+                if (isUnaryLeft) continue;
 
-                    case ORDER_DIVIDE:
-                        Value = Tokens->Tokens[Offset - 1] / Tokens->Tokens[Offset + 1];
-                        break;
-
-                    case ORDER_ADDITION:
-                        Value = Tokens->Tokens[Offset - 1] + Tokens->Tokens[Offset + 1];
-                        break;
-
-                    case ORDER_SUBSTRACTION:
-                        Value = Tokens->Tokens[Offset - 1] + Tokens->Tokens[Offset + 1];
-                        break;
-
-                    default: return;
-                }
-
-                //Repairing Tokens.
-                Tokens->TokenCount -= 2;
-                Tokens->Tokens[Offset - 1] = Value;
-
-                for (uint32_t z = Offset; Tokens->TokenCount; z++)
-                    Tokens->Tokens[z] = Tokens->Tokens[z + 1];
-
-                //Repairing Orders.
-                Orders->OperatorCounts[x]--;
-                for (uint32_t z = 0; z < Orders->OperatorCounts[x]; z++)
-                    Orders->OperatorLocations[x][z] = Orders->OperatorLocations[x][z + 1];
-
-                optimiseArithmetic(Tokens, Orders);
+                uint8_t Safe = (LeftPrecedence < Precedence);
+                if (Left == '+' && Precedence == 1) Safe = 1;
+                if (Left == '*' && Operator == '*') Safe = 1;
+                if (!Safe) continue;
             }
-            else continue;
+
+            //Right neighbour: "2 + 3 * a" must not become "5 * a".
+            if (Offset + 2 < Tokens->TokenCount && Tokens->Type[Offset + 2] == TOKEN_TYPE_OPERATOR)
+                if (foldPrecedence(Tokens->Tokens[Offset + 2]) > Precedence) continue;
+
+            uint32_t First = Tokens->Tokens[Offset - 1];
+            uint32_t Second = Tokens->Tokens[Offset + 1];
+            uint64_t Exact = 0;
+
+            switch ((char)Operator)
+            {
+                case '*': Exact = (uint64_t)First * Second; break;
+                case '+': Exact = (uint64_t)First + Second; break;
+
+                case '-':
+                    if (First < Second) continue;
+                    Exact = First - Second;
+                    break;
+
+                case '/':
+                case '%':
+                    //Leave division by zero and negative operands for run time.
+                    if (!Second || First > 0x7FFFFFFF || Second > 0x7FFFFFFF) continue;
+                    Exact = (Operator == '/') ? First / Second : First % Second;
+                    break;
+
+                default: continue;
+            }
+
+            if (Exact > WENDIGO_CONSTANT_MAX) continue;
+
+            //Replace the three tokens with the result, shifting the rest down by two.
+            Tokens->Tokens[Offset - 1] = (uint32_t)Exact;
+            Tokens->TokenCount -= 2;
+
+            for (uint32_t z = Offset; z < Tokens->TokenCount; z++)
+            {
+                Tokens->Tokens[z] = Tokens->Tokens[z + 2];
+                Tokens->Type[z] = Tokens->Type[z + 2];
+                Tokens->FunctionParamCounts[z] = Tokens->FunctionParamCounts[z + 2];
+                Tokens->FunctionArguments[z] = Tokens->FunctionArguments[z + 2];
+            }
+
+            Folded = 1;
+            break;
         }
-
-    return;
-}
-
-void addBlock(uint8_t Type)
-{
-    //Adding to the block.
-    BlockVariableList[BlockVariableListCount].Location = _wendigoAssemblerTextBufferLength;
-    BlockVariableList[BlockVariableListCount++].Type = Type;
-
-    switch(_wendigoMainGlobalInputArch)
-    {
-        case ARCH_AARCH32:
-            if (!Type) _wendigoAssemblerTextBufferLength += STACK_AARCH32_CONDITIONLESS;
-            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += STACK_AARCH32_CONDITIONLESS;
-            else _wendigoAssemblerTextBufferLength += STACK_AARCH32_CONDITIONAL;
-            return;
-
-        case ARCH_AARCH64:
-            if (!Type) _wendigoAssemblerTextBufferLength += STACK_AARCH64_CONDITIONLESS;
-            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += STACK_AARCH64_CONDITIONLESS;
-            else _wendigoAssemblerTextBufferLength += STACK_AARCH64_CONDITIONAL;
-            return;
-
-        case ARCH_THUMB2:
-            if(!Type) _wendigoAssemblerTextBufferLength += STACK_THUMB2_CONDITIONLESS;
-            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += STACK_THUMB2_CONDITIONLESS;
-            else _wendigoAssemblerTextBufferLength += STACK_THUMB2_CONDITIONAL;
-            return;
-        
-        case ARCH_X86:
-            return;
-
-        case ARCH_X64:
-            if (!Type) _wendigoAssemblerTextBufferLength += STACK_X64_CONDITIONLESS;
-            else if (Type == BLOCK_FUNCTION_SPECIFIER) _wendigoAssemblerTextBufferLength += STACK_X64_CONDITIONLESS;
-            else _wendigoAssemblerTextBufferLength += STACK_X64_CONDITIONAL;
-            return;
-
-        default: 
-            printf("MALLOC STACK CHANGE NOT SET, UNKNOWN ARCH!\n");
-            exit(101);
-            return;
     }
 
+    //Operator locations have moved, so rebuild them.
+    for (uint32_t x = 0; x < OPERATOR_COUNT; x++) Orders->OperatorCounts[x] = 0;
+    getPrecedence(Orders, Tokens);
     return;
 }
 
-void removeBlock(uint32_t Amount)
+//Stack frames.
+//Every variable gets its own slot at [sp + offset], aligned to its size. The function
+//prologue reserves the whole frame once, so nothing inside the body moves the stack.
+uint32_t allocateStackSlot(uint32_t Size)
 {
+    uint32_t Alignment = 1;
+    while (Alignment < Size && Alignment < 8) Alignment <<= 1;
+
+    uint32_t Offset = (_wendigoArithStackTop + Alignment - 1) & ~(Alignment - 1);
+    _wendigoArithStackTop = Offset + Size;
+
+    if (_wendigoArithStackTop > _wendigoArithGlobalHighestStackOffset)
+        _wendigoArithGlobalHighestStackOffset = _wendigoArithStackTop;
+
+    return Offset;
+}
+
+//Size of "sub sp, N" so that sp is aligned for calls once the frame is allocated.
+uint32_t getFrameSize(void)
+{
+    uint32_t Alignment = assemblerABI.StackAlignment;
+    uint32_t Entry = assemblerABI.EntryStackBytes;
+    uint32_t Size = ((_wendigoArithGlobalHighestStackOffset + Entry + Alignment - 1) & ~(Alignment - 1)) - Entry;
+
+    if (assemblerABI.RoundFrameSize) Size = assemblerABI.RoundFrameSize(Size);
+    return Size;
+}
+
+uint32_t reserveHole(uint32_t Size)
+{
+    uint32_t Location = _wendigoAssemblerTextBufferLength;
+    _wendigoAssemblerTextBufferLength += Size;
+    return Location;
+}
+
+//Pads from the current position to End with no-ops. Fails if the code overran the hole.
+static uint8_t padTo(uint32_t End)
+{
+    if (_wendigoAssemblerTextBufferLength > End) return 1;
+    if (_wendigoAssemblerTextBufferLength == End) return 0;
+
+    return assemblerNop(End - _wendigoAssemblerTextBufferLength);
+}
+
+//Writes "add/sub sp, Amount" into a hole made by reserveHole(StackHoleSize).
+uint8_t patchStackAdjustment(uint32_t Location, uint8_t isAdd, uint32_t Amount)
+{
+    if (assemblerABI.MaximumFrameSize && Amount > assemblerABI.MaximumFrameSize) return 1;
+
     uint32_t Temp = _wendigoAssemblerTextBufferLength;
+    _wendigoAssemblerTextBufferLength = Location;
+
     AssemblerDescriptor LHS = { 0 }, RHS = { 0 };
+    LHS.Type = ASSEMBLER_TYPE_REGISTER;
+    LHS.RegisterSize = 3;
+    LHS.Union.Register = REGISTER_STACKPOINTER;
 
-    //Removal from block. (LAST IN FIRST OUT)
-    uint8_t Type = BlockVariableList[--BlockVariableListCount].Type;
-    _wendigoAssemblerTextBufferLength = BlockVariableList[BlockVariableListCount].Location;
+    RHS.Type = ASSEMBLER_TYPE_IMMEDIATE;
+    RHS.RegisterSize = 3;
+    RHS.Union.Value = Amount;
 
-    uint32_t ActualStackSize = 8;
-
-    switch(Type)
-    {
-        case '!':
-            assemblerEQ(Temp);
-            break;
-
-        case '=':
-            assemblerNE(Temp);
-            break;
-
-        case '<':
-            assemblerGT(Temp);
-            break;
-
-        case '>':
-            assemblerLT(Temp);
-            break;
-
-        case 0:
-            LHS.Type = ASSEMBLER_TYPE_REGISTER;
-            LHS.RegisterSize = 3;
-            LHS.Union.Register = REGISTER_STACKPOINTER;
-
-           
-            while (ActualStackSize <= Amount) ActualStackSize <<= 1;
-
-            RHS.Type = ASSEMBLER_TYPE_IMMEDIATE;
-            RHS.Union.Value = Amount;
-            RHS.RegisterSize = 3;
-
-            assemblerSub(&LHS, &RHS);
-            break;
-
-        default:
-            LHS.Type = ASSEMBLER_TYPE_REGISTER;
-            LHS.RegisterSize = 3;
-            LHS.Union.Register = REGISTER_STACKPOINTER;
-
-            while (ActualStackSize <= Amount) ActualStackSize <<= 1;
-
-            RHS.Type = ASSEMBLER_TYPE_IMMEDIATE;
-            RHS.Union.Value = Amount;
-            RHS.RegisterSize = 3;
-
-            assemblerSub(&LHS, &RHS);
-            break;
-    }
+    uint8_t Result = 0;
+    if (Amount) Result = isAdd ? assemblerAdd(&LHS, &RHS) : assemblerSub(&LHS, &RHS);
+    if (!Result) Result = padTo(Location + assemblerABI.StackHoleSize);
 
     _wendigoAssemblerTextBufferLength = Temp;
-    return;
+    return Result;
+}
+
+static uint32_t branchSize(uint8_t Condition)
+{
+    return (Condition == CONDITION_ALWAYS) ? assemblerABI.JumpHoleSize : assemblerABI.BranchHoleSize;
+}
+
+uint8_t patchBranch(uint32_t Location, uint8_t Condition, uint32_t Target)
+{
+    uint32_t Temp = _wendigoAssemblerTextBufferLength;
+    _wendigoAssemblerTextBufferLength = Location;
+
+    uint8_t Result = assemblerBranch(Condition, Target);
+    if (!Result) Result = padTo(Location + branchSize(Condition));
+
+    _wendigoAssemblerTextBufferLength = Temp;
+    return Result;
+}
+
+uint8_t emitBranch(uint8_t Condition, uint32_t Target)
+{
+    uint32_t Location = reserveHole(branchSize(Condition));
+    return patchBranch(Location, Condition, Target);
+}
+
+//Blocks.
+uint32_t newBlockIdentity(void)
+{
+    return ++_wendigoBlockIdentity;
+}
+
+BlockDescriptor* addBlock(uint8_t Type)
+{
+    if (BlockVariableListCount >= MaxBlockSlots) return 0;
+
+    BlockDescriptor* Block = &BlockVariableList[BlockVariableListCount++];
+    zeroMemory(Block, sizeof(BlockDescriptor));
+
+    Block->Location = _wendigoAssemblerTextBufferLength;
+    Block->StackTop = _wendigoArithStackTop;
+    Block->Type = Type;
+    Block->Identity = newBlockIdentity();
+
+    //The function body's hole holds "sub sp, FrameSize".
+    if (Type == BLOCK_FUNCTION_SPECIFIER) reserveHole(assemblerABI.StackHoleSize);
+    return Block;
+}
+
+BlockDescriptor* currentBlock(void)
+{
+    if (!BlockVariableListCount) return 0;
+    return &BlockVariableList[BlockVariableListCount - 1];
+}
+
+BlockDescriptor* blockAt(uint32_t Depth)
+{
+    if (Depth >= BlockVariableListCount) return 0;
+    return &BlockVariableList[BlockVariableListCount - 1 - Depth];
+}
+
+uint32_t blockDepth(void)
+{
+    return BlockVariableListCount;
+}
+
+//Closes the innermost block's scope: slots of its variables become free again.
+uint8_t popBlock(void)
+{
+    if (!BlockVariableListCount) return 1;
+
+    BlockDescriptor* Block = &BlockVariableList[--BlockVariableListCount];
+    if (Block->Type != BLOCK_FUNCTION_SPECIFIER) _wendigoArithStackTop = Block->StackTop;
+    return 0;
+}
+
+//Returns the type of the innermost open block, or 0xFF if none is open.
+uint8_t currentBlockType(void)
+{
+    if (!BlockVariableListCount) return 0xFF;
+    return BlockVariableList[BlockVariableListCount - 1].Type;
+}
+
+uint8_t addPendingJump(uint32_t Location, uint8_t Condition, uint8_t Kind, uint32_t Owner)
+{
+    if (_wendigoPendingJumpCount >= WENDIGO_MAX_PENDING_JUMPS) return 1;
+
+    PendingJump* Jump = &_wendigoPendingJumps[_wendigoPendingJumpCount++];
+    Jump->Location = Location;
+    Jump->Owner = Owner;
+    Jump->Condition = Condition;
+    Jump->Kind = Kind;
+    Jump->isResolved = 0;
+    return 0;
+}
+
+uint8_t resolvePendingJumps(uint32_t Owner, uint8_t Kind, uint32_t Target, uint8_t includeResolved)
+{
+    for (uint32_t x = 0; x < _wendigoPendingJumpCount; x++)
+    {
+        PendingJump* Jump = &_wendigoPendingJumps[x];
+        if (Jump->Owner != Owner || Jump->Kind != Kind) continue;
+        if (Jump->isResolved && !includeResolved) continue;
+
+        if (patchBranch(Jump->Location, Jump->Condition, Target)) return 1;
+        Jump->isResolved = 1;
+    }
+
+    return 0;
+}
+
+//Called when a function starts: pending jumps never cross functions.
+void arithResetPendingJumps(void)
+{
+    _wendigoPendingJumpCount = 0;
 }
 
 uint8_t arithCreateBlock(StatementDescriptor* Statement)
 {
-    ++_wendigoArithJumpNumber;
-    ++_wendigoArithPrecedenceCount;
-
-    addBlock(0);
-    return 0;
+    return addBlock(BLOCK_PLAIN) ? 0 : 1;
 }
 
-uint8_t arithEndBlock(StatementDescriptor* Statement)
+//Struct and union declarations. Members are laid out like C: each at the next offset
+//aligned to its own alignment; the size is rounded up to the largest alignment.
+static uint8_t declareAggregate(StatementDescriptor* Statement, uint8_t isUnion)
 {
-    removeBlock(BlockVariableList[BlockVariableListCount].Location);
+    uint32_t Signature = Statement->Signature;
+    if (Signature >= MaxStructSlots || Structs[Signature].isDeclared) return 1;
+
+    uint16_t Count = Statement->ArithmeticLength / 4;
+    if (!Count || Count > 16 || Statement->ArithmeticLength % 4) return 1;
+
+    StructDescriptor* Struct = &Structs[Signature];
+    zeroMemory(Struct, sizeof(StructDescriptor));
+
+    uint32_t Offset = 0, Size = 0;
+    uint8_t Alignment = 1;
+
+    for (uint16_t x = 0; x < Count; x++)
+    {
+        uint32_t Type = readWord(Statement->Arithmetic + x * 4);
+        uint32_t MemberSize = getVariableSize(Type);
+        uint8_t MemberAlignment = getTypeAlignment(Type);
+
+        //Unknown/undeclared member type.
+        if (!MemberSize) return 1;
+
+        if (MemberAlignment > Alignment) Alignment = MemberAlignment;
+
+        if (isUnion)
+        {
+            Struct->Offsets[x] = 0;
+            if (MemberSize > Size) Size = MemberSize;
+        }
+        else
+        {
+            Offset = (Offset + MemberAlignment - 1) & ~(uint32_t)(MemberAlignment - 1);
+            Struct->Offsets[x] = Offset;
+            Offset += MemberSize;
+            Size = Offset;
+        }
+
+        Struct->ParamTypes[x] = Type;
+    }
+
+    Struct->ParamCount = Count;
+    Struct->Alignment = Alignment;
+    Struct->ByteSize = (Size + Alignment - 1) & ~(uint32_t)(Alignment - 1);
+    Struct->isUnion = isUnion;
+    Struct->isDeclared = 1;
     return 0;
 }
 
 uint8_t arithDeclareStruct(StatementDescriptor* Statement)
 {
-    uint16_t Signature = Statement->Signature;
-    Structs[Signature].ByteSize = 0;
+    return declareAggregate(Statement, 0);
+}
 
-    //Parsing Types, making sure they're valid.
-    uint16_t x = 0;
-    for(; x < Statement->ArithmeticLength / 4; x++)
-    {
-        uint32_t Type = *((uint32_t*)(Statement->Arithmetic + x * 4));
+uint8_t arithDeclareUnion(StatementDescriptor* Statement)
+{
+    return declareAggregate(Statement, 1);
+}
 
-        if (Type & CALI_DATATYPE_POINTER) Structs[Signature].ByteSize += 8;
-        else if (Type & (CALI_DATATYPE_STRUCTURE << 16)) 
-        {
-            //Is a fancy data structure.
-        }
-        else Structs[Signature].ByteSize += Type & CALI_DATATYPE_ALLSIZE;
-        
-        Structs[Signature].ParamTypes[x] = Type;
-    }
+uint8_t initArith(WILDescriptor* WILDetails, AllocatorDescriptor* AllocationDetails)
+{
+    if (initAssembler(WILDetails)) return 1;
 
-    Structs[Signature].ParamCount = x;
+    Functions = (FunctionDescriptor*)AllocationDetails->FunctionBuffer;
+    Variables = (VariableDescriptor*)AllocationDetails->VariableBuffer;
+    Structs = (StructDescriptor*)AllocationDetails->StructBuffer;
+    BlockVariableList = (BlockDescriptor*)AllocationDetails->BlockBuffer;
+
+    MaxVariableSlots = AllocationDetails->VariableBufferSize / sizeof(VariableDescriptor);
+    MaxFunctionSlots = AllocationDetails->FunctionBufferSize / sizeof(FunctionDescriptor);
+    MaxStructSlots = AllocationDetails->StructBufferSize / sizeof(StructDescriptor);
+    MaxBlockSlots = AllocationDetails->BlockBufferSize / sizeof(BlockDescriptor);
+
+    //Every compilation starts from a clean slate.
+    zeroMemory(Functions, MaxFunctionSlots * sizeof(FunctionDescriptor));
+    zeroMemory(Variables, MaxVariableSlots * sizeof(VariableDescriptor));
+    zeroMemory(Structs, MaxStructSlots * sizeof(StructDescriptor));
+
+    zeroMemory(_wendigoStringOffsets, sizeof(_wendigoStringOffsets));
+    zeroMemory(_wendigoStringDefined, sizeof(_wendigoStringDefined));
+    zeroMemory(_wendigoGlobals, sizeof(_wendigoGlobals));
+
+    BlockVariableListCount = 0;
+    _wendigoFloatLiteralCount = 0;
+    _wendigoBlockIdentity = 0;
+    _wendigoPendingJumpCount = 0;
+
+    _wendigoArithFunctionSignature = 0;
+    _wendigoArithFunctionCount = 0;
+    _wendigoArithStackTop = 0;
+    _wendigoArithGlobalHighestStackOffset = 0;
+
+    assemblerReset();
     return 0;
 }
 
-void addCallFixup(uint32_t Signature)
+void endArith(WILDescriptor* WILDetails)
 {
-    if (CallFixupCount >= MAX_CALL_FIXUPS)
-    {
-        printf("Too many calls to functions that are not defined yet!\n");
-        exit(1);
-    }
-
-    CallFixupLocations[CallFixupCount] = _wendigoAssemblerTextBufferLength;
-    CallFixupSignatures[CallFixupCount++] = Signature;
-}
-
-//Re-emits each recorded call in place, now that its target has an address.
-//Call instructions are a fixed size on every backend, so this overwrites exactly the original.
-uint8_t resolveCallFixups(void)
-{
-    uint32_t End = _wendigoAssemblerTextBufferLength;
-
-    for (uint32_t x = 0; x < CallFixupCount; x++)
-    {
-        if (!Functions[CallFixupSignatures[x]].doesExist)
-        {
-            printf("Call to function %u, which is never defined!\n", CallFixupSignatures[x]);
-            return 1;
-        }
-
-        _wendigoAssemblerTextBufferLength = CallFixupLocations[x];
-        assemblerCall(CallFixupSignatures[x]);
-    }
-
-    _wendigoAssemblerTextBufferLength = End;
-    CallFixupCount = 0;
-    return 0;
-}
-
-void initArith(void)
-{
-    if (_wendigoMainGlobalJITFlag) initJIT();
-
-    //Zeroed, so doesExist is 0 for functions not defined yet.
-    Functions = calloc(128, sizeof(FunctionDescriptor));
-    if (!Functions) return;
-
-    Structs = malloc(sizeof(StructDescriptor) * 128);
-    if (!Structs) return;
-
-    BlockVariableList = malloc(sizeof(StructDescriptor) * 128);
-    if (!BlockVariableList) return;
-    return;
-}
-
-void endArith(void)
-{
-    resolveCallFixups();
-    fwrite(_wendigoAssemblerTextBuffer, 1, _wendigoAssemblerTextBufferLength, _wendigoMainGlobalOutputFile);
-
-    free(_wendigoAssemblerTextBuffer);
-    free(Functions);
-    free(Structs);
-    
-    free(BlockVariableList);
+    *WILDetails->WILTEXTOutputBufferSize = _wendigoAssemblerTextBufferLength;
+    *WILDetails->WILBSSOutputBufferSize = _wendigoAssemblerBSSBufferLength;
+    *WILDetails->WILRODATAOutputBufferSize = _wendigoAssemblerRODATABufferLength;
+    *WILDetails->WILDATAOutputBufferSize = _wendigoAssemblerDATABufferLength;
     return;
 }
