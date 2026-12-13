@@ -7,9 +7,11 @@
 
 static void printUsage(const char* Program)
 {
-    printf("Usage: %s <input.wil> -o <output> [-a ARCH] [-be] [-jit [-base ADDRESS] [-e SIGNATURE|NAME]]\n", Program);
+    printf("Usage: %s <input.wil> -o <output> [-a ARCH] [-be] [-O] [-emit-wil FILE] [-jit [-base ADDRESS] [-e SIGNATURE|NAME]]\n", Program);
     printf("  -a     X64 (default), X86, AARCH64, AARCH32, THUMB2, THUMB\n");
     printf("  -be    big-endian (ARM targets)\n");
+    printf("  -O     optimise the WIL first (constant variables, variables used once, dead variables, constant folding)\n");
+    printf("  -emit-wil FILE  also write the WIL that is compiled (after -O), e.g. for WILDebug\n");
     printf("  -jit   write a raw image instead of an ELF object\n");
     printf("  -base  address the JIT image will run at (needed for data and absolute addresses)\n");
     printf("  -e     JIT entry function: a signature or a symbol name (default signature 0)\n");
@@ -41,6 +43,8 @@ int main(int Argc, char** Argv)
 {
     char* InputLocation = 0;
     char* OutputLocation = 0;
+    char* EmitWil = 0;
+    uint8_t Optimise = 0;
 
     WendigoDescriptor Descriptor = { 0 };
     Descriptor.Architecture = ARCH_X64;
@@ -92,6 +96,18 @@ int main(int Argc, char** Argv)
             continue;
         }
 
+        if (!strcmp("-O", Argv[x]))
+        {
+            Optimise = 1;
+            continue;
+        }
+
+        if (!strcmp("-emit-wil", Argv[x]) && x + 1 < Argc)
+        {
+            EmitWil = Argv[++x];
+            continue;
+        }
+
         if (!strcmp("-o", Argv[x]) && x + 1 < Argc)
         {
             OutputLocation = Argv[++x];
@@ -131,6 +147,35 @@ int main(int Argc, char** Argv)
     uint32_t OutputCapacity = (uint32_t)InputSize * 128 + 65536;
     uint8_t* OutputBuffer = (uint8_t*)calloc(OutputCapacity, 1);
     if (!OutputBuffer) return 2;
+
+    //-O: the optimiser runs here, so its result can also be written out (-emit-wil).
+    if (Optimise)
+    {
+        OptimiseStatistics Statistics = { 0 };
+        uint8_t* Optimised = (uint8_t*)malloc((size_t)InputSize * 2 + 16);
+        uint32_t OptimisedSize = 0;
+
+        if (Optimised && !wendigoOptimise(InputBuffer, (uint32_t)InputSize, Optimised, (uint32_t)InputSize * 2, &OptimisedSize, &Statistics))
+        {
+            printf("Optimiser: %u constant variable(s), %u used once, %u dead, %u constant operation(s) folded; %u -> %u bytes of WIL in %u round(s).\n",
+                Statistics.Constants, Statistics.Inlined, Statistics.Dead, Statistics.Folded, Statistics.InputSize, Statistics.OutputSize, Statistics.Rounds);
+            free(InputBuffer);
+            InputBuffer = Optimised;
+            InputSize = OptimisedSize;
+        }
+        else
+        {
+            printf("Optimiser: the WIL could not be optimised; compiling it as it is.\n");
+            free(Optimised);
+        }
+    }
+
+    if (EmitWil)
+    {
+        FILE* Wil = fopen(EmitWil, "wb");
+        if (!Wil || fwrite(InputBuffer, 1, (size_t)InputSize, Wil) != (size_t)InputSize) { printf("Could not write %s.\n", EmitWil); return 2; }
+        fclose(Wil);
+    }
 
     Descriptor.InputBuffer = InputBuffer;
     Descriptor.InputBufferSize = (uint32_t)InputSize;

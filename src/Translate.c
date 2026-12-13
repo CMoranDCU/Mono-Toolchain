@@ -63,17 +63,7 @@ static uint8_t writeStatements(StatementDescriptor* Statement)
     return 1;
 }
 
-//Which fields follow each opcode, in order: signature (u32), type (u32), then a u16
-//length and that many payload bytes.
-enum StatementFields
-{
-    FIELD_SIGNATURE = 0x01,
-    FIELD_TYPE      = 0x02,
-    FIELD_PAYLOAD   = 0x04,
-    FIELD_INVALID   = 0x80,
-};
-
-static uint8_t statementFields(uint8_t Opcode)
+uint8_t wilStatementFields(uint8_t Opcode)
 {
     switch (Opcode)
     {
@@ -131,7 +121,7 @@ static uint8_t containsYield(int8_t* Input, uint32_t Size)
         uint8_t Opcode = (uint8_t)Input[x++];
         if (Opcode == STATEMENT_YIELD) return 1;
 
-        uint8_t Fields = statementFields(Opcode);
+        uint8_t Fields = wilStatementFields(Opcode);
         if (Fields == FIELD_INVALID) return 0;
         if (Fields & FIELD_SIGNATURE) x += 4;
         if (Fields & FIELD_TYPE) x += 4;
@@ -202,7 +192,7 @@ uint8_t _wendigoGenerateAssembly(WILDescriptor* WILDetails, AllocatorDescriptor*
         (void)StatementStart;
         Statement.Opcode = (uint8_t)Input[x++];
 
-        uint8_t Fields = statementFields(Statement.Opcode);
+        uint8_t Fields = wilStatementFields(Statement.Opcode);
         if (Fields == FIELD_INVALID) return 5;
 
         if (Fields & FIELD_SIGNATURE)

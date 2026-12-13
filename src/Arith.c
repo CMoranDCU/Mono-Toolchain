@@ -903,7 +903,6 @@ static uint8_t evaluateExpressionProperties(StatementDescriptor* Statement, Toke
 
     if (getTokens(Tokens, Statement)) return 1;
     getPrecedence(&Orders, Tokens);
-    optimiseArithmetic(Tokens, &Orders);
 
     return writeArithmetic(Tokens, isSigned, Width);
 }
@@ -1267,7 +1266,6 @@ static uint8_t evaluateTyped(StatementDescriptor* Statement, uint32_t TargetType
 
     if (getTokens(&Tokens, &Expression)) return 1;
     getPrecedence(&Orders, &Tokens);
-    optimiseArithmetic(&Tokens, &Orders);
 
     ExpressionTree Tree;
     Tree.Tokens = &Tokens;
@@ -1399,7 +1397,6 @@ static uint8_t expressionType(StatementDescriptor* Statement, uint32_t* Type)
 
     if (getTokens(&Tokens, Statement)) return 1;
     getPrecedence(&Orders, &Tokens);
-    optimiseArithmetic(&Tokens, &Orders);
 
     ExpressionTree Tree;
     Tree.Tokens = &Tokens;

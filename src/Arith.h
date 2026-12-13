@@ -67,7 +67,6 @@ uint8_t isStructType(uint32_t Type);
 uint8_t getTokens(TokenDescriptor* Tokens, StatementDescriptor* Statement);
 uint8_t addFloatLiteral(uint64_t Bits, uint8_t Size, uint32_t* Offset);
 void getPrecedence(PrecedenceDescriptor* Orders, TokenDescriptor* Tokens);
-void optimiseArithmetic(TokenDescriptor* Tokens, PrecedenceDescriptor* Orders);
 
 //Stack frames.
 extern uint32_t _wendigoArithStackTop;

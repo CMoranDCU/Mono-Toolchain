@@ -2,7 +2,7 @@ CC = gcc
 Flags = -Wall -O3
 
 LIBRARY_SOURCES = AOT.c Arith.c ArithHelper.c Assembler.c AssemblyAARCH32.c AssemblyAARCH64.c AssemblyThumb1.c \
-	AssemblyThumb2.c Assemblyx64.c ELF.c JIT.c Translate.c Wendigo.c
+	AssemblyThumb2.c Assemblyx64.c ELF.c JIT.c Optimise.c Translate.c Wendigo.c
 HEADERS = $(wildcard *.h)
 
 #Command-line compiler (hosted).

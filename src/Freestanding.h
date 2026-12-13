@@ -1,5 +1,6 @@
 #pragma once
 #include "Includes.h"
+#include "Optimise.h"
 
 /*
 	Wendigo library interface.
@@ -80,6 +81,11 @@ typedef struct _WendigoDescriptor
 	//JIT output: offset of the generated resume routine (see WendigoContext), or
 	//WENDIGO_NO_RESUME when the program has no YIELD. (Thumb: add 1 to call it)
 	uint32_t ResumePoint;
+
+	//Run the WIL optimiser (Optimise.h) first. Freestanding builds need
+	//FreestandingDescriptor.OptimiseBuffer; Statistics (optional) receives what it did.
+	uint8_t Optimise;
+	OptimiseStatistics* Statistics;
 } WendigoDescriptor;
 
 #define WENDIGO_NO_RESUME 0xFFFFFFFFu
@@ -142,6 +148,10 @@ typedef struct _FreestandingDescriptor
 
 	uint32_t DataBufferSize;
 	int8_t* DataBuffer;
+
+	//For Descriptor.Optimise: at least the input's size (twice it allows several rounds).
+	uint32_t OptimiseBufferSize;
+	uint8_t* OptimiseBuffer;
 } FreestandingDescriptor;
 
 uint8_t wendigoCompile(WendigoDescriptor* Descriptor, FreestandingDescriptor* Memory);

@@ -174,6 +174,34 @@ uint8_t wendigoCompile(WendigoDescriptor* Descriptor, FreestandingDescriptor* Me
 #endif
 	}
 
+	//The optimiser rewrites the WIL into its own buffer first.
+	const uint8_t* Input = Descriptor->InputBuffer;
+	uint32_t InputSize = Descriptor->InputBufferSize;
+#ifndef WENDIGO_FREESTANDING
+	uint8_t* OwnedOptimise = 0;
+#endif
+
+	if (Descriptor->Optimise)
+	{
+		uint8_t* Buffer = Memory->OptimiseBuffer;
+		uint32_t Capacity = Memory->OptimiseBufferSize;
+
+#ifndef WENDIGO_FREESTANDING
+		if (!Buffer || Capacity < InputSize)
+		{
+			Capacity = InputSize * 2;
+			Buffer = OwnedOptimise = (uint8_t*)malloc(Capacity);
+		}
+#endif
+
+		uint32_t Optimised = 0;
+		if (Buffer && Capacity >= InputSize && !wendigoOptimise(Input, InputSize, Buffer, Capacity, &Optimised, Descriptor->Statistics))
+		{
+			Input = Buffer;
+			InputSize = Optimised;
+		}
+	}
+
 	//Global settings the compiler reads.
 	_wendigoMainGlobalInputArch = Descriptor->Architecture;
 	_wendigoMainGlobalEndianFlag = Descriptor->Endian;
@@ -187,8 +215,8 @@ uint8_t wendigoCompile(WendigoDescriptor* Descriptor, FreestandingDescriptor* Me
 	uint32_t OutputSize = Descriptor->OutputBufferSize;
 
 	WILDescriptor WILDetails = { 0 };
-	WILDetails.WILInputBuffer = (int8_t*)Descriptor->InputBuffer;
-	WILDetails.WILInputBufferSize = Descriptor->InputBufferSize;
+	WILDetails.WILInputBuffer = (int8_t*)Input;
+	WILDetails.WILInputBufferSize = InputSize;
 
 	WILDetails.WILTEXTOutputBuffer = Memory->TextBuffer;
 	WILDetails.WILTEXTOutputBufferSize = &TextSize;
@@ -241,6 +269,7 @@ uint8_t wendigoCompile(WendigoDescriptor* Descriptor, FreestandingDescriptor* Me
 	}
 
 #ifndef WENDIGO_FREESTANDING
+	free(OwnedOptimise);
 	if (Memory == &Owned)
 	{
 		free(Owned.FunctionBuffer); free(Owned.VariableBuffer); free(Owned.StructBuffer); free(Owned.BlockBuffer);
